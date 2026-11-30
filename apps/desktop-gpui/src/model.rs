@@ -136,6 +136,9 @@ pub enum View {
     Files,
     /// What the scan is made of, by kind of file, with each kind's share.
     Types,
+    /// How old the files are, what changed since the baseline scan, and how the
+    /// volume has grown.
+    Insights,
 }
 
 impl View {
@@ -147,6 +150,7 @@ impl View {
             View::Details => "Details",
             View::Files => "Files",
             View::Types => "Types",
+            View::Insights => "Insights",
         }
     }
 
@@ -158,6 +162,7 @@ impl View {
             View::Details => "details",
             View::Files => "files",
             View::Types => "types",
+            View::Insights => "insights",
         }
     }
 
@@ -174,6 +179,7 @@ impl View {
             "details" | "list" | "table" => Some(View::Details),
             "files" | "largest" | "biggest" => Some(View::Files),
             "types" | "categories" | "kinds" => Some(View::Types),
+            "insights" | "ages" | "report" | "reports" => Some(View::Insights),
             _ => None,
         }
     }
