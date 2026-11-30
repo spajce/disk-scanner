@@ -80,14 +80,57 @@ jobs:
           Copy-Item README.md $stage/
           Compress-Archive -Path $stage -DestinationPath "dist/disk-scanner-$tag-${{ matrix.package }}.zip"
 
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
+      # macOS ships a real .app bundle: that is the only way the Dock, the menu
+      # bar and Finder show the app's own name and icon, and it keeps the
+      # "first launch needs right-click → Open" story to one item.
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
           stage="stage/disk-scanner-$tag-${{ matrix.package }}"
-          mkdir -p "$stage" dist
+          app="$stage/Disk Scanner.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          cp target/release/disk-scanner "$app/Contents/MacOS/disk-scanner"
+          cp apps/desktop-gpui/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleName</key><string>Disk Scanner</string>
+              <key>CFBundleDisplayName</key><string>Disk Scanner</string>
+              <key>CFBundleExecutable</key><string>disk-scanner</string>
+              <key>CFBundleIdentifier</key><string>io.github.spajce.disk-scanner</string>
+              <key>CFBundleIconFile</key><string>AppIcon</string>
+              <key>CFBundlePackageType</key><string>APPL</string>
+              <key>CFBundleShortVersionString</key><string>${tag#v}</string>
+              <key>CFBundleVersion</key><string>${tag#v}</string>
+              <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+              <key>LSMinimumSystemVersion</key><string>11.0</string>
+              <key>NSHighResolutionCapable</key><true/>
+              <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          cp README.md "$stage/"
+          tar -czf "dist/disk-scanner-$tag-${{ matrix.package }}.tar.gz" -C stage "$(basename "$stage")"
+
+      # Linux gets the freedesktop icon theme tree and a launcher entry, so the
+      # window's app id can be matched to the sunburst in the taskbar and the
+      # applications menu.
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          stage="stage/disk-scanner-$tag-${{ matrix.package }}"
+          mkdir -p "$stage/icons" dist
           cp target/release/disk-scanner "$stage/"
+          cp -r apps/desktop-gpui/assets/linux/hicolor "$stage/icons/"
+          cp apps/desktop-gpui/assets/disk-scanner.desktop "$stage/"
+          cp scripts/install-linux.sh "$stage/install.sh"
+          chmod +x "$stage/install.sh"
           cp README.md "$stage/"
           tar -czf "dist/disk-scanner-$tag-${{ matrix.package }}.tar.gz" -C stage "$(basename "$stage")"
 
