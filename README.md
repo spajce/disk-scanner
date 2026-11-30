@@ -17,13 +17,14 @@ kind of file. It runs on Windows, macOS and Linux.
 
 Grab the archive for your platform from the
 [releases page](https://github.com/spajce/disk-scanner/releases/latest), unpack it and run
-the `disk-scanner` binary inside. No installer and nothing else to install.
+the app inside. No installer and nothing else to install; the Linux archive carries an
+optional `install.sh` that only adds a launcher entry and the icon.
 
 | Platform | Archive | Note |
 | --- | --- | --- |
 | Windows | `disk-scanner-*-windows-x64.zip` | run `disk-scanner.exe` |
-| macOS (Apple silicon) | `disk-scanner-*-macos-arm64.tar.gz` | not notarised: first launch needs *right-click → Open* |
-| Linux | `disk-scanner-*-linux-x64.tar.gz` | needs the distribution's X11/Wayland, font and GL libraries, which a desktop install already has |
+| macOS (Apple silicon) | `disk-scanner-*-macos-arm64.tar.gz` | open `Disk Scanner.app`; not notarised, so the first launch needs *right-click → Open* |
+| Linux | `disk-scanner-*-linux-x64.tar.gz` | run `./disk-scanner`, or `./install.sh` for the launcher entry and icon; needs the distribution's X11/Wayland, font and GL libraries, which a desktop install already has |
 
 Building from source — including Intel Macs — is described [below](#building).
 
@@ -61,11 +62,13 @@ Building from source — including Intel Macs — is described [below](#building
 - **Breakdown panel** — the biggest items in the open folder, colour-matched to the chart and
   highlighted in step with the pointer.
 - **Act on what you find** — reveal an item in the file manager, or move it to the Recycle
-  Bin after a confirmation. In the details and files views the same actions sit in the
-  toolbar, and a right click opens the shell's context menu for that item, with whatever the
-  system offers — rename, properties, *Open with*, *Send to*, third-party commands. The
-  navigation pane answers a right click the same way, so a volume or a folder in the tree can
-  be renamed, moved or deleted without leaving the window.
+  Bin (the Trash on macOS) after a confirmation. In the details and files views the same
+  actions sit in the toolbar, and a right click opens the desktop's menu for that item: on
+  Windows the shell's own, with whatever the machine has registered — rename, properties,
+  *Open with*, *Send to*, third-party verbs; on macOS a native menu with Open, Open With,
+  Show in Finder, Copy Path and Move to Trash. The navigation pane and the chart answer a
+  right click the same way, so a volume or a folder in the tree can be renamed, moved or
+  deleted without leaving the window.
 - **Live progress** — files, bytes and the folder being read, with a *Stop* button, in the
   card over the chart.
 - **Light, dark, or follow the system** — the choice is remembered.
@@ -74,8 +77,8 @@ Building from source — including Intel Macs — is described [below](#building
   download it; *Restart and install* closes the window, lets a small script swap the binary and
   starts the new build again.
 - **Keyboard** — `Backspace` / `↑` / `←` go up, `1` – `6` switch views, `Enter` opens the
-  selected folder (in Files, its containing folder), `F5` or `Ctrl+R` rescans, `Esc` dismisses
-  or pauses.
+  selected folder (in Files, its containing folder), `F5` or `Ctrl+R` (`Cmd+R` on macOS)
+  rescans, `Esc` dismisses or pauses.
 
 Everything is drawn by the app itself; there is no webview in the window.
 
@@ -111,7 +114,25 @@ crates/disk-scan/src/index.rs    largest files and per-kind totals from the same
 crates/disk-scan/src/cache.rs    snapshot format for the tree and the index
 crates/disk-scan/src/drives.rs   volume enumeration
 scripts/rust-env.ps1             builds through a complete C++ toolchain
+scripts/make-icon.py             draws the icon, in every format the three desktops read
 vendor/xattr/                    one-crate patch, see the note in Cargo.toml
+```
+
+### Icons
+
+One drawing, four containers, all written by `scripts/make-icon.py` (Pillow):
+
+| File | Platform | Used by |
+| --- | --- | --- |
+| `assets/icon.ico` | Windows | embedded in the executable by `build.rs`, then set on the window with `WM_SETICON`; entries for 16 – 256 px, two DPI steps included |
+| `assets/AppIcon.icns` | macOS | `Contents/Resources` of the `.app` bundle, 16 – 1024 px with the Retina slots |
+| `assets/icon.png` | macOS | embedded in the binary, so a copy started straight from the archive or by `cargo run` still gets the sunburst in the Dock |
+| `assets/linux/hicolor/` | Linux | the freedesktop theme tree shipped in the archive; the window's app id (`disk-scanner`) is what links it to the running window |
+
+Regenerate them all after changing the mark:
+
+```sh
+python3 scripts/make-icon.py
 ```
 
 ## Building
@@ -119,7 +140,9 @@ vendor/xattr/                    one-crate patch, see the note in Cargo.toml
 Requires Rust 1.85+ and a C/C++ toolchain:
 
 - **Windows** — the MSVC toolchain and the Windows SDK.
-- **macOS** — the Xcode command line tools.
+- **macOS** — the Xcode command line tools, which supply the SDK and the linker. The window
+  layer's Metal shaders are compiled on the first launch instead of at build time, so the
+  Metal toolchain that only a full Xcode has is not needed.
 - **Linux** — a C toolchain plus the development packages the window layer needs: X11 or
   Wayland, xkbcommon, fontconfig/freetype, and the GL/Vulkan drivers.
 
@@ -133,13 +156,14 @@ scripts\rust-env.ps1 cargo run               # debug build, opens the last scann
 scripts\rust-env.ps1 cargo test
 ```
 
-The app remembers the last scanned folder in `%APPDATA%\disk-scanner\last-root.txt` and
-rescans it on start. A volume already walked in this session repaints instantly from memory.
-A finished walk is also written to `%APPDATA%\disk-scanner\snapshots`, so the first frame of
-the next run draws the previous tree instead of waiting for the walk to finish; the newest
-four snapshots are kept and the walk refreshes them behind the window. A downloaded update
-waits in `%APPDATA%\disk-scanner\updates` until the restart installs it. A file list exported
-from the Files view lands in the Downloads folder.
+The app remembers the last scanned folder in `last-root.txt` and rescans it on start. Its
+folder is `%APPDATA%\disk-scanner` on Windows, `~/Library/Application Support/disk-scanner`
+on macOS and `$XDG_CONFIG_HOME/disk-scanner` (or `~/.config/disk-scanner`) on Linux. A volume
+already walked in this session repaints instantly from memory. A finished walk is also written
+to the `snapshots` folder there, so the first frame of the next run draws the previous tree
+instead of waiting for the walk to finish; the newest four snapshots are kept and the walk
+refreshes them behind the window. A downloaded update waits in `updates` until the restart
+installs it. A file list exported from the Files view lands in the Downloads folder.
 
 For reference, a full `C:\` walk here (3.25 M files, 532 K folders) takes about 7 s with the
 parallel walker and about 22 s single-threaded.
@@ -160,4 +184,9 @@ If this tool saves you time, you can support its development.
   operating system has no such limit.
 - Files that vanish or are locked mid-scan are counted as skipped instead of aborting.
 - Deletes go wherever the desktop puts them — the Recycle Bin, the Trash, or the freedesktop
-  trash — and volume roots are refused.
+  trash — and volume roots are refused. On macOS the move is done by `NSFileManager`, the
+  same call Finder makes, so *Put Back* restores the item; the AppleScript route it replaced
+  needed permission to control Finder the first time anything was deleted.
+- macOS has no way to borrow Finder's menu: the entries that applications add to it are
+  Finder Sync extensions, which only load inside a signed bundle. The right-click menu there
+  is the app's own `NSMenu` with the standard verbs instead.
