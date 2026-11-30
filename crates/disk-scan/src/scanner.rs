@@ -22,7 +22,7 @@ use std::os::windows::ffi::OsStringExt;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::index::{Buckets, Category, FileIndex, ScanIndex};
+use crate::index::{Ages, Buckets, Category, FileIndex, ScanIndex};
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT` — junctions, mount points and friends.
 #[cfg(windows)]
@@ -339,18 +339,23 @@ struct Listing {
     files: Vec<(u64, PathBuf)>,
     /// Per-category totals for every file in this directory.
     buckets: Buckets,
+    /// Last-write dates for every file in this directory.
+    ages: Ages,
     files_seen: u64,
     bytes: u64,
     errors: u64,
 }
 
 impl Listing {
-    /// A listing of a readable directory with nothing in it.
-    fn empty() -> Self {
+    /// A listing of a readable directory with nothing in it. The age histogram
+    /// starts at the year the walk started, so every worker agrees on slot
+    /// zero.
+    fn empty(ages_base: i32) -> Self {
         Listing {
             subdirs: Vec::new(),
             files: Vec::new(),
             buckets: Buckets::default(),
+            ages: Ages::new(ages_base),
             files_seen: 0,
             bytes: 0,
             errors: 0,
@@ -549,13 +554,13 @@ fn read_dir_fast(
         // not read.
         let error = unsafe { GetLastError() };
         return if error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES {
-            Some(Listing::empty())
+            Some(Listing::empty(index.ages_base()))
         } else {
             None
         };
     }
 
-    let mut listing = Listing::empty();
+    let mut listing = Listing::empty(index.ages_base());
     // Rebuilt for each entry that keeps a path — the packed ones, whose size
     // the volume call needs, and the ones big enough to be drawn. Leaving a
     // stale path in place would pair this file's size with the previous
@@ -620,6 +625,7 @@ fn read_dir_fast(
                     listing.files_seen += 1;
                     listing.bytes += size;
                     listing.buckets.add(Category::of_wide(name), size);
+                    listing.ages.add(modified, size);
                     if have_path {
                         index.offer(&joined, size, modified);
                     }
@@ -653,7 +659,7 @@ fn list_dir(
 ) -> Option<Listing> {
     use std::os::unix::fs::MetadataExt;
 
-    let mut listing = Listing::empty();
+    let mut listing = Listing::empty(index.ages_base());
 
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = match entry {
@@ -697,12 +703,12 @@ fn list_dir(
         if size >= DEDUPE_FLOOR && !count_once(&meta, links) {
             continue;
         }
+        let modified = meta.mtime();
         listing.files_seen += 1;
         listing.bytes += size;
-        listing
-            .buckets
-            .add(Category::of_path(&path), size);
-        index.offer(&path, size, meta.mtime());
+        listing.buckets.add(Category::of_path(&path), size);
+        listing.ages.add(modified, size);
+        index.offer(&path, size, modified);
         if size >= FILE_FLOOR {
             listing.files.push((size, path));
         }
@@ -813,6 +819,7 @@ fn walk(
         counters.errors.fetch_add(listing.errors, Ordering::Relaxed);
     }
     index.add_buckets(&listing.buckets);
+    index.add_ages(&listing.ages);
 
     // Split whenever a directory actually branches. Rayon steals the work, so
     // deep trees get walked by every core instead of only the first few levels;
@@ -1054,6 +1061,7 @@ fn node_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::AGE_SLOTS;
     use std::fs;
     use std::sync::atomic::AtomicBool;
 
@@ -1159,6 +1167,31 @@ mod tests {
         assert_eq!(raw.size, expected);
         assert_eq!(raw.files, 3);
         assert_eq!(raw.dirs, 2);
+    }
+
+    #[test]
+    fn the_walk_dates_every_file_it_counts() {
+        use std::time::{Duration, SystemTime};
+
+        let tree = TempTree::new("ages");
+        tree.file("now.bin", 1024);
+        tree.file("old.bin", 1024);
+
+        let old = SystemTime::now() - Duration::from_secs(10 * 365 * 86_400);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(tree.0.join("old.bin"))
+            .unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+
+        let (_, index) =
+            scan_indexed(&tree.0, &AtomicBool::new(false), &ScanCounters::new()).unwrap();
+        let total = index.ages.total();
+        assert_eq!(total.files, 2, "both files are dated");
+        assert_eq!(index.ages.slot(0).files, 1, "today's file is in slot zero");
+        let older: u64 = (1..AGE_SLOTS).map(|slot| index.ages.slot(slot).files).sum();
+        assert_eq!(older, 1, "the old file is outside this year");
     }
 
     #[test]

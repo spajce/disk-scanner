@@ -269,6 +269,142 @@ impl Buckets {
     }
 }
 
+/// How many recent years the age histogram keeps one slot for.
+pub const AGE_YEARS: usize = 30;
+/// Slot for files modified before the oldest kept year.
+pub const AGE_OLDER: usize = AGE_YEARS;
+/// Slot for files whose modification date the walk could not read.
+pub const AGE_UNKNOWN: usize = AGE_YEARS + 1;
+/// Number of slots in an age histogram.
+pub const AGE_SLOTS: usize = AGE_YEARS + 2;
+
+/// When the files of a scan were last written, as bytes and file counts per
+/// calendar year.
+///
+/// Slot `i` below [`AGE_YEARS`] is the year `base_year - i`; the last two
+/// slots collect everything older than the window and everything the walk
+/// could not date. Storing years rather than "days ago" keeps a snapshot
+/// truthful after it has sat on disk for a while, and the window is small
+/// enough to write into every snapshot without noticing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ages {
+    slots: [Bucket; AGE_SLOTS],
+    base_year: i32,
+}
+
+impl Default for Ages {
+    fn default() -> Self {
+        Ages::new(current_year())
+    }
+}
+
+impl Ages {
+    pub fn new(base_year: i32) -> Self {
+        Ages {
+            slots: [Bucket::default(); AGE_SLOTS],
+            base_year,
+        }
+    }
+
+    /// The calendar year whose files fill slot zero.
+    pub fn base_year(&self) -> i32 {
+        self.base_year
+    }
+
+    /// Bytes and files in one slot; out-of-range indices clamp to the last.
+    pub fn slot(&self, index: usize) -> Bucket {
+        self.slots[index.min(AGE_SLOTS - 1)]
+    }
+
+    /// The calendar year a slot stands for, when it stands for a single year.
+    pub fn slot_year(&self, index: usize) -> Option<i32> {
+        (index < AGE_YEARS).then(|| self.base_year - index as i32)
+    }
+
+    /// Count one file. `modified` is seconds since the Unix epoch, or `-1`
+    /// when the walk could not read it.
+    pub fn add(&mut self, modified: i64, size: u64) {
+        let index = self.index_for(modified);
+        let slot = &mut self.slots[index];
+        slot.bytes = slot.bytes.saturating_add(size);
+        slot.files = slot.files.saturating_add(1);
+    }
+
+    /// Merge another histogram. Two walks of the same tree share a base year;
+    /// aligning by calendar year keeps a merge correct even if one does not.
+    pub fn merge(&mut self, other: &Ages) {
+        for (index, slot) in other.slots.iter().enumerate() {
+            let target = match other.slot_year(index) {
+                Some(year) => self.index_for_year(year),
+                None => index,
+            };
+            let into = &mut self.slots[target];
+            into.bytes = into.bytes.saturating_add(slot.bytes);
+            into.files = into.files.saturating_add(slot.files);
+        }
+    }
+
+    pub fn total(&self) -> Bucket {
+        self.slots.iter().fold(Bucket::default(), |sum, slot| Bucket {
+            bytes: sum.bytes.saturating_add(slot.bytes),
+            files: sum.files.saturating_add(slot.files),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|slot| slot.files == 0)
+    }
+
+    /// Refill one slot, for the snapshot decoder.
+    pub(crate) fn set_slot(&mut self, index: usize, bucket: Bucket) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = bucket;
+        }
+    }
+
+    fn index_for(&self, modified: i64) -> usize {
+        if modified < 0 {
+            return AGE_UNKNOWN;
+        }
+        self.index_for_year(year_of(modified))
+    }
+
+    fn index_for_year(&self, year: i32) -> usize {
+        let back = self.base_year - year;
+        if back < 0 {
+            0
+        } else if back as usize >= AGE_YEARS {
+            AGE_OLDER
+        } else {
+            back as usize
+        }
+    }
+}
+
+/// Calendar year of a Unix timestamp, in UTC.
+fn year_of(seconds: i64) -> i32 {
+    // Days since the epoch to a proleptic Gregorian year, without pulling in a
+    // date crate for the one arithmetic an age bucket needs.
+    let days = seconds.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (year + (month <= 2) as i64) as i32
+}
+
+fn current_year() -> i32 {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0);
+    year_of(seconds)
+}
+
 /// One file the index kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHit {
@@ -287,6 +423,8 @@ pub struct ScanIndex {
     /// Large files first, at most [`BIG_FILES`]; duplicate candidates.
     pub big: Vec<FileHit>,
     pub buckets: Buckets,
+    /// Last-write dates of every counted file, by year.
+    pub ages: Ages,
 }
 
 impl ScanIndex {
@@ -305,6 +443,10 @@ pub struct FileIndex {
     big_floor: AtomicU64,
     big_cap: usize,
     buckets: Mutex<Buckets>,
+    ages: Mutex<Ages>,
+    /// The calendar year the age histogram's slot zero stands for. Fixed when
+    /// the walk starts, so every worker files its dates against the same year.
+    ages_base: i32,
 }
 
 impl Default for FileIndex {
@@ -319,6 +461,7 @@ impl FileIndex {
     }
 
     fn with_caps(top_cap: usize, big_cap: usize) -> Self {
+        let ages_base = current_year();
         FileIndex {
             top: Mutex::new(Vec::new()),
             top_floor: AtomicU64::new(0),
@@ -328,6 +471,21 @@ impl FileIndex {
             big_floor: AtomicU64::new(BIG_FLOOR - 1),
             big_cap,
             buckets: Mutex::new(Buckets::default()),
+            ages: Mutex::new(Ages::new(ages_base)),
+            ages_base,
+        }
+    }
+
+    /// The calendar year whose files fill age slot zero for this walk.
+    pub fn ages_base(&self) -> i32 {
+        self.ages_base
+    }
+
+    /// Merge one directory's age histogram.
+    pub fn add_ages(&self, ages: &Ages) {
+        match self.ages.lock() {
+            Ok(mut guard) => guard.merge(ages),
+            Err(poisoned) => poisoned.into_inner().merge(ages),
         }
     }
 
@@ -422,11 +580,16 @@ impl FileIndex {
             .buckets
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ages = self
+            .ages
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         ScanIndex {
             files,
             big,
             buckets,
+            ages,
         }
     }
 }
@@ -519,6 +682,51 @@ mod tests {
         assert_eq!(scan.files.len(), 2, "both belong in the largest-file list");
         assert_eq!(scan.big.len(), 1, "only the big one is a duplicate candidate");
         assert!(scan.big[0].path.ends_with("large.bin"));
+    }
+
+    #[test]
+    fn age_slots_count_calendar_years() {
+        let mut ages = Ages::new(2026);
+        ages.add(1_767_225_600, 30); // 2026-01-15
+        ages.add(1_798_675_200, 40); // 2026-12-31, still slot zero
+        ages.add(1_748_736_000, 50); // 2025-06-01
+        ages.add(1_709_164_800, 60); // 2024-02-29
+        ages.add(833_587_200, 70); // 1996-06-01, before the window
+        ages.add(0, 80); // 1970, before the window
+        ages.add(-1, 90); // the walk could not date it
+
+        assert_eq!(ages.slot(0), Bucket { bytes: 70, files: 2 });
+        assert_eq!(ages.slot(1), Bucket { bytes: 50, files: 1 });
+        assert_eq!(ages.slot(2), Bucket { bytes: 60, files: 1 });
+        assert_eq!(ages.slot(AGE_OLDER), Bucket { bytes: 150, files: 2 });
+        assert_eq!(ages.slot(AGE_UNKNOWN), Bucket { bytes: 90, files: 1 });
+        assert_eq!(ages.slot_year(0), Some(2026));
+        assert_eq!(ages.slot_year(AGE_YEARS - 1), Some(1997));
+        assert_eq!(ages.slot_year(AGE_OLDER), None);
+        assert_eq!(ages.total(), Bucket { bytes: 420, files: 7 });
+    }
+
+    #[test]
+    fn age_histograms_merge_by_calendar_year() {
+        let mut early = Ages::new(2026);
+        early.add(1_748_736_000, 100); // 2025
+        let mut late = Ages::new(2027);
+        late.add(1_748_736_000, 50); // 2025, slot two there
+        late.add(1_767_225_600, 25); // 2026
+
+        late.merge(&early);
+        assert_eq!(late.slot(2), Bucket { bytes: 150, files: 2 });
+        assert_eq!(late.slot(1), Bucket { bytes: 25, files: 1 });
+    }
+
+    #[test]
+    fn the_walk_s_ages_ride_along_with_the_index() {
+        let index = FileIndex::with_caps(4, 4);
+        let mut ages = Ages::new(2026);
+        ages.add(1_748_736_000, 10);
+        index.add_ages(&ages);
+        let scan = index.finish();
+        assert_eq!(scan.ages.slot(1), Bucket { bytes: 10, files: 1 });
     }
 
     #[test]

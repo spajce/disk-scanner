@@ -3,9 +3,10 @@
 [![Latest release](https://img.shields.io/github/v/release/spajce/disk-scanner)](https://github.com/spajce/disk-scanner/releases/latest)
 
 A native desktop app that shows where the space on a drive went. It reads a volume or a
-folder in one pass and draws the result six ways: a zoomable sunburst, a treemap, a heatmap,
-a sortable details table, a list of the biggest files on the whole volume and a breakdown by
-kind of file. It runs on Windows, macOS and Linux.
+folder in one pass and draws the result seven ways: a zoomable sunburst, a treemap, a heatmap,
+a sortable details table, a list of the biggest files on the whole volume, a breakdown by
+kind of file, and a report of what is old, what changed since the last scan and how the
+volume has grown. It runs on Windows, macOS and Linux.
 
 ![Disk Scanner](docs/screenshot.png)
 
@@ -32,17 +33,18 @@ Building from source — including Intel Macs — is described [below](#building
 
 - **One pass, cancellable.** A volume or a folder, stoppable at any time; *Stop* parks the
   walk with its counters and *Continue* resumes it.
-- **Six views of the same tree** (`1` – `6`, or the buttons in the top bar):
+- **Seven views of the same tree** (`1` – `7`, or the buttons in the top bar):
   - **Rings** — a zoomable sunburst, one ring per folder level. Click a slice to open a
     folder; hover to trace its ancestry.
   - **Treemap** — nested rectangles sized by the space used, so the big items read at a
     glance.
   - **Heatmap** — one cell per item in the open folder, coloured by size on a log scale, so
     a thousand small files stand out as clearly as one big folder.
-  - **Details** — a sortable table of the open folder: name, size, file and folder counts,
-    status, date modified and type. Click a header to sort, double-click or `Enter` to open.
-    The rows scroll with a bar on the right, the divider between two headers drags to set that
-    column's width, and a right click hands the folder or file to the shell's own menu.
+  - **Details** — a sortable table of the open folder: name, size, change since the last
+    scan, file and folder counts, date modified and type. Click a header to sort, double-click
+    or `Enter` to open. The rows scroll with a bar on the right, the divider between two
+    headers drags to set that column's width, and a right click hands the folder or file to
+    the shell's own menu.
   - **Files** — the biggest files anywhere in the scan, whatever folder they sit in, with
     their folder, size, date modified and kind. Sort on any column, filter to one kind, then
     open the containing folder, reveal the file, move it to the Recycle Bin, or export the
@@ -50,6 +52,13 @@ Building from source — including Intel Macs — is described [below](#building
   - **Types** — the scan's total size split by kind of file (documents, images, video, audio,
     archives, installers, code, disk images, backups, fonts), largest first, each with its
     share of the volume and file count. One click lists that kind in the Files view.
+  - **Insights** — how old the files are, what changed since the scan before this one, and
+    how the volume has grown. The age chart groups the scan by last-write year, so a drive
+    full of untouched archives reads differently from one holding this week's downloads.
+    Below it, the oldest large files are listed with their age and folder (the same reveal
+    and Recycle Bin actions as the Files view), the biggest added, removed, grown and shrunk
+    folders are one click from the details table, and a growth line plots every saved scan.
+    *Export report* writes the whole thing to a self-contained HTML file.
 - **Duplicate finder** — from the Files view, compare the files of 1 MB and up by their
   contents: sizes first, then the start of each file, then the whole file for the survivors
   only. Identical copies are grouped with the space they waste, and the same toolbar reveals
@@ -76,7 +85,7 @@ Building from source — including Intel Macs — is described [below](#building
   When it is newer, the version in the status bar picks up the accent and a click offers to
   download it; *Restart and install* closes the window, lets a small script swap the binary and
   starts the new build again.
-- **Keyboard** — `Backspace` / `↑` / `←` go up, `1` – `6` switch views, `Enter` opens the
+- **Keyboard** — `Backspace` / `↑` / `←` go up, `1` – `7` switch views, `Enter` opens the
   selected folder (in Files, its containing folder), `F5` or `Ctrl+R` (`Cmd+R` on macOS)
   rescans, `Esc` dismisses or pauses.
 
@@ -94,12 +103,18 @@ Sizes are what the disk actually holds: compressed, sparse and cloud placeholder
 measured by their allocated size, hard links are counted once, and symlinks and other reparse
 points are skipped so nothing is counted twice.
 
-The same pass keeps a small index beside the tree: the largest files on the whole volume and
-the total size and count of each kind of file. It is capped on purpose — twenty thousand
-paths, not millions — so it fits in the snapshot, and the Files and Types views are ready as
-soon as the walk finishes, or on the first frame after a restart. The duplicate search is the
-one thing that reads files again: only the indexed files of a megabyte and up, and only their
-first block before the few survivors are hashed whole.
+The same pass keeps a small index beside the tree: the largest files on the whole volume, the
+total size and count of each kind of file, and the bytes written per calendar year. It is
+capped on purpose — twenty thousand paths, not millions — so it fits in the snapshot, and the
+Files, Types and Insights views are ready as soon as the walk finishes, or on the first frame
+after a restart. The duplicate search is the one thing that reads files again: only the
+indexed files of a megabyte and up, and only their first block before the few survivors are
+hashed whole.
+
+Before a finished walk replaces the snapshot, the one it replaces is kept as the baseline, so
+the next window can compare the two trees: the details table shows each row's change, and the
+Insights view ranks what appeared, disappeared, grew or shrank. Each finished walk also
+appends a line to the volume's small growth file; the Insights line chart is drawn from it.
 
 ## Layout
 
@@ -110,7 +125,7 @@ apps/desktop-gpui/src/theme.rs   palettes and number formatting
 apps/desktop-gpui/src/sys.rs     shell integration, theme probe, file dates
 apps/desktop-gpui/src/update.rs  release lookup, download, installer hand-off
 crates/disk-scan/src/scanner.rs  parallel walk and tree compaction
-crates/disk-scan/src/index.rs    largest files and per-kind totals from the same pass
+crates/disk-scan/src/index.rs    largest files, per-kind totals and the age histogram
 crates/disk-scan/src/cache.rs    snapshot format for the tree and the index
 crates/disk-scan/src/drives.rs   volume enumeration
 scripts/rust-env.ps1             builds through a complete C++ toolchain
@@ -161,9 +176,11 @@ folder is `%APPDATA%\disk-scanner` on Windows, `~/Library/Application Support/di
 on macOS and `$XDG_CONFIG_HOME/disk-scanner` (or `~/.config/disk-scanner`) on Linux. A volume
 already walked in this session repaints instantly from memory. A finished walk is also written
 to the `snapshots` folder there, so the first frame of the next run draws the previous tree
-instead of waiting for the walk to finish; the newest four snapshots are kept and the walk
-refreshes them behind the window. A downloaded update waits in `updates` until the restart
-installs it. A file list exported from the Files view lands in the Downloads folder.
+instead of waiting for the walk to finish; the newest four snapshots are kept, the tree each
+one replaced is kept beside it as the comparison baseline, and the walk refreshes them behind
+the window. A downloaded update waits in `updates` until the restart installs it. A file list
+exported from the Files view and an HTML report exported from Insights land in the Downloads
+folder.
 
 For reference, a full `C:\` walk here (3.25 M files, 532 K folders) takes about 7 s with the
 parallel walker and about 22 s single-threaded.
