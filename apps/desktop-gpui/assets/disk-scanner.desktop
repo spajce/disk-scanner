@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Disk Scanner
+GenericName=Disk Usage Analyzer
+Comment=See where the space on a drive went
+Exec=disk-scanner
+Icon=disk-scanner
+Terminal=false
+Categories=System;Filesystem;Utility;
+Keywords=disk;usage;space;du;storage;cleanup;treemap;sunburst;
+StartupNotify=true
+
+# The window sets this as its app id (WM_CLASS on X11, app_id on Wayland), which
+# is how a running window is matched back to this entry and its icon.
+StartupWMClass=disk-scanner

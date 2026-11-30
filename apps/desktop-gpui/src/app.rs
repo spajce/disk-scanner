@@ -29,11 +29,30 @@ use crate::model::{
 use crate::theme;
 use crate::update;
 
+// The app-level command the window bar offers on macOS. Windows and Linux end
+// the process when the window goes; macOS keeps it running and expects a menu
+// bar, so the system's Quit command needs an action to call.
+#[cfg(target_os = "macos")]
+gpui::actions!(disk_scanner, [Quit]);
+
+/// What the desktop calls this app: the launcher entry is
+/// `disk-scanner.desktop`, the icon is `disk-scanner`, and the window carries
+/// the same name so a running window is matched back to both.
+pub const APP_ID: &str = "disk-scanner";
+
 const TOPBAR_H: f32 = 62.0;
 const STATUSBAR_H: f32 = 30.0;
 const PANEL_W: f32 = 352.0;
 const GAP: f32 = 14.0;
 const PAD: f32 = 14.0;
+
+/// The window's typeface. macOS has no `Segoe UI`, so it asks for the system
+/// font — the same one its own windows draw — instead of falling back to
+/// whatever the text stack picks.
+#[cfg(target_os = "macos")]
+const UI_FONT: &str = ".SystemUIFont";
+#[cfg(not(target_os = "macos"))]
+const UI_FONT: &str = "Segoe UI";
 
 // The hover tooltip is an overlay card: fixed width, and tall enough for the
 // name, the path and the numbers line.
@@ -520,7 +539,7 @@ impl DiskApp {
                 .iter()
                 .find(|drive| drive.kind == "fixed")
                 .map(|drive| drive.root.clone())
-                .unwrap_or_else(|| "C:\\".to_string())
+                .unwrap_or_else(|| default_root())
         });
         let placed = Arc::new(Mutex::new(Placed {
             origin: point(px(0.), px(0.)),
@@ -973,6 +992,25 @@ impl DiskApp {
     fn end_col_drag(&mut self, cx: &mut Context<Self>) {
         if self.col_drag.take().is_some() {
             cx.notify();
+        }
+    }
+
+    /// Open the context menu for a node of the chart or the breakdown panel.
+    ///
+    /// macOS gets the app's own `NSMenu` — Open, Open With, Show in Finder,
+    /// Copy Path, Move to Trash — which is what a Mac user expects from a right
+    /// click, and what the details table, the file list and the navigation pane
+    /// already open. Windows and Linux keep the two-row card the chart paints
+    /// for itself, because there is no shell menu to borrow there.
+    fn context_menu(&mut self, node: Arc<Node>, x: f32, y: f32, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (x, y);
+            self.shell_menu(node.path.clone(), cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.menu = Some(Menu { x, y, node });
         }
     }
 
@@ -1512,8 +1550,11 @@ impl DiskApp {
             "Delete file"
         };
         let text = format!(
-            "Move this to the Recycle Bin?\n\n{}\n{}\n\nYou can restore it from the Recycle Bin.",
-            node.path, detail
+            "Move this to the {}?\n\n{}\n{}\n\nYou can restore it from the {}.",
+            crate::sys::trash_name(),
+            node.path,
+            detail,
+            crate::sys::trash_name()
         );
         let owner = crate::sys::active_window();
         let path = node.path.clone();
@@ -1536,8 +1577,9 @@ impl DiskApp {
                     Ok(()) => {
                         this.remove_subtree(&path, cx);
                         this.note = Some(format!(
-                            "Moved {} to the Recycle Bin",
-                            short_name(&path, 44)
+                            "Moved {} to the {}",
+                            short_name(&path, 44),
+                            crate::sys::trash_name()
                         ));
                     }
                     Err(error) => this.note = Some(error),
@@ -1573,7 +1615,7 @@ impl DiskApp {
 
     /// Forget the indexed files a delete removed.
     ///
-    /// A Recycle Bin delete changes the volume without a walk, so the file list
+    /// A delete to the trash changes the volume without a walk, so the file list
     /// and the type totals would keep counting the files that are gone. The
     /// bytes per type are only corrected by the next full scan (they are merged
     /// atomically during the walk), which `types_stale` admits on screen.
@@ -2328,9 +2370,12 @@ impl DiskApp {
                         .text_size(px(10.5))
                         .text_color(theme::text_faint())
                         .child(if dupes_mode {
-                            "Pick a copy to reveal it or delete it. Keep at least one copy of each set."
+                            "Pick a copy to reveal it or delete it. Keep at least one copy of each set.".to_string()
                         } else {
-                            "Pick a row to open its folder, reveal it or move it to the Recycle Bin."
+                            format!(
+                                "Pick a row to open its folder, reveal it or move it to the {}.",
+                                crate::sys::trash_name()
+                            )
                         }),
                 );
             }
@@ -3057,7 +3102,7 @@ impl DiskApp {
             .flex_col()
             .gap(px(2.0))
             .p(px(NAV_PAD))
-            .child(section_label("THIS PC"));
+            .child(section_label(crate::sys::VOLUMES_LABEL));
 
         // Volumes are the top level of the tree, and their folders hang off
         // them: one list instead of a drive picker above a folder list. The row
@@ -4166,7 +4211,7 @@ impl DiskApp {
                 menu,
                 origin,
                 MENU_REVEAL_TOP + 7.0,
-                "Reveal in Explorer".to_string(),
+                format!("Reveal in {}", crate::sys::file_manager_name()),
                 theme::text(),
                 FontWeight::NORMAL,
             ));
@@ -4453,7 +4498,7 @@ impl DiskApp {
                 menu,
                 origin,
                 MENU_REVEAL_TOP + 7.0,
-                "Reveal in Explorer".to_string(),
+                format!("Reveal in {}", crate::sys::file_manager_name()),
                 theme::text(),
                 FontWeight::NORMAL,
             ));
@@ -4826,11 +4871,7 @@ impl DiskApp {
                     let viewport = window.viewport_size();
                     let max_x = f32::from(viewport.width) - MENU_W - 8.0;
                     let max_y = f32::from(viewport.height) - MENU_H - 8.0;
-                    self.menu = Some(Menu {
-                        x: x.min(max_x).max(8.0),
-                        y: y.min(max_y).max(8.0),
-                        node,
-                    });
+                    self.context_menu(node, x.min(max_x).max(8.0), y.min(max_y).max(8.0), cx);
                     // The tooltip would otherwise sit on top of the card.
                     self.hover = None;
                     self.tooltip = None;
@@ -4859,7 +4900,13 @@ impl DiskApp {
             "backspace" | "arrowup" | "arrowleft" => self.go_up(cx),
             // Refresh the folder in the focus card, or the volume at the root.
             "f5" => self.rescan_focus(cx),
-            "r" if event.keystroke.modifiers.control => self.rescan_focus(cx),
+            // Ctrl+R everywhere else, Cmd+R where the desktop puts commands on
+            // the command key.
+            "r" if event.keystroke.modifiers.control
+                || (cfg!(target_os = "macos") && event.keystroke.modifiers.platform) =>
+            {
+                self.rescan_focus(cx)
+            }
             // 1 / 2 / 3 / 4 / 5 / 6 pick the view, like the toolbar buttons.
             "1" => self.set_view(View::Rings, cx),
             "2" => self.set_view(View::Treemap, cx),
@@ -4910,7 +4957,12 @@ impl DiskApp {
         }
         for (index, (label, full)) in segments.into_iter().enumerate() {
             if index > 0 || folded {
-                row = row.child(div().px(px(1.0)).opacity(0.45).child("\\"));
+                row = row.child(
+                    div()
+                        .px(px(1.0))
+                        .opacity(0.45)
+                        .child(std::path::MAIN_SEPARATOR.to_string()),
+                );
             }
             let color = if index == last {
                 theme::text_dim()
@@ -5025,11 +5077,12 @@ impl DiskApp {
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             if right_node.kind != Kind::Other && !right_node.path.is_empty() {
-                                this.menu = Some(Menu {
-                                    x: f32::from(event.position.x),
-                                    y: f32::from(event.position.y),
-                                    node: right_node.clone(),
-                                });
+                                this.context_menu(
+                                    right_node.clone(),
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                    cx,
+                                );
                                 cx.notify();
                             }
                         }),
@@ -6648,15 +6701,37 @@ fn prune(node: &Arc<Node>, target: &str) -> Arc<Node> {
     })
 }
 
+/// The root a fresh install opens when volume discovery came back empty: the
+/// system drive, spelled the way its platform spells it.
+#[cfg(windows)]
+fn default_root() -> String {
+    "C:\\".to_string()
+}
+
+#[cfg(not(windows))]
+fn default_root() -> String {
+    "/".to_string()
+}
+
 /// Where the app keeps its small state files: `%APPDATA%\disk-scanner` on
-/// Windows, `$XDG_CONFIG_HOME/disk-scanner` (or `~/.config/disk-scanner`)
-/// everywhere else.
+/// Windows, `~/Library/Application Support/disk-scanner` on macOS, and
+/// `$XDG_CONFIG_HOME/disk-scanner` (or `~/.config/disk-scanner`) on Linux.
 #[cfg(windows)]
 fn config_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|base| std::path::PathBuf::from(base).join("disk-scanner"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("disk-scanner")
+    })
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn config_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
@@ -6801,7 +6876,7 @@ impl Render for DiskApp {
             .bg(theme::bg())
             .text_color(theme::text())
             .text_size(px(13.0))
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)))
             .child(self.top_bar(cx));
 
@@ -6846,6 +6921,19 @@ impl Render for DiskApp {
 }
 
 pub fn open(cx: &mut App) {
+    // A Mac window without a menu bar has no Quit at all, and closing the
+    // window leaves the process running, so the smallest useful menu is
+    // installed before the window opens.
+    #[cfg(target_os = "macos")]
+    {
+        cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus(vec![gpui::Menu {
+            name: "Disk Scanner".into(),
+            items: vec![gpui::MenuItem::action("Quit Disk Scanner", Quit)],
+        }]);
+    }
+
     let bounds = gpui::Bounds::centered(
         None,
         gpui::size(px(1320.0), px(880.0)),
@@ -6860,6 +6948,10 @@ pub fn open(cx: &mut App) {
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
+            // Linux pairs a running window with its launcher entry through this
+            // name: it becomes `WM_CLASS` on X11 and the app id on Wayland, so
+            // the taskbar finds `disk-scanner.desktop` and its icon.
+            app_id: Some(APP_ID.to_string()),
             ..Default::default()
         },
         |_window, cx| cx.new(DiskApp::new),
@@ -7397,10 +7489,25 @@ mod tests {
         assert!(!format_index_date(0).is_empty());
     }
 
+    /// Fixtures are written with `/` and turned into the platform's own form,
+    /// because `is_inside` compares against the platform separator: a literal
+    /// `C:\…` path is one component everywhere else, so the pruning would look
+    /// broken on macOS and Linux even though it is not.
+    fn fixture(path: &str) -> String {
+        #[cfg(windows)]
+        {
+            path.replace('/', "\\")
+        }
+        #[cfg(not(windows))]
+        {
+            path.to_string()
+        }
+    }
+
     #[test]
     fn deleting_a_copy_drops_it_from_its_set_and_forgets_a_lonely_copy() {
         let hit = |path: &str, size: u64| FileHit {
-            path: path.to_string(),
+            path: fixture(path),
             size,
             modified: -1,
         };
@@ -7409,16 +7516,16 @@ mod tests {
                 DupGroup {
                     size: 3_000_000,
                     copies: vec![
-                        hit(r"C:\photos\holiday.jpg", 3_000_000),
-                        hit(r"C:\backup\holiday copy.jpg", 3_000_000),
-                        hit(r"C:\backup\holiday again.jpg", 3_000_000),
+                        hit("/photos/holiday.jpg", 3_000_000),
+                        hit("/backup/holiday copy.jpg", 3_000_000),
+                        hit("/backup/holiday again.jpg", 3_000_000),
                     ],
                 },
                 DupGroup {
                     size: 2_000_000,
                     copies: vec![
-                        hit(r"C:\a\notes.pdf", 2_000_000),
-                        hit(r"C:\b\notes.pdf", 2_000_000),
+                        hit("/a/notes.pdf", 2_000_000),
+                        hit("/b/notes.pdf", 2_000_000),
                     ],
                 },
             ],
@@ -7426,14 +7533,14 @@ mod tests {
             cancelled: false,
         };
 
-        let pruned = prune_duplicate_copies(&scan, r"C:\backup");
+        let pruned = prune_duplicate_copies(&scan, &fixture("/backup"));
         assert_eq!(pruned.hashed, 7);
         assert_eq!(pruned.groups.len(), 1, "the set under the deleted path is gone");
         assert_eq!(pruned.groups[0].copies.len(), 2);
         assert_eq!(pruned.groups[0].size, 2_000_000);
 
         // One copy left in its own set: nothing to compare any more.
-        let pruned = prune_duplicate_copies(&scan, r"C:\a");
+        let pruned = prune_duplicate_copies(&scan, &fixture("/a"));
         assert_eq!(pruned.groups.len(), 1);
         assert_eq!(pruned.groups[0].copies.len(), 3);
     }

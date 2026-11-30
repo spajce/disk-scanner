@@ -23,6 +23,18 @@ embed-resource = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# GPUI compiles its Metal shaders at build time through `xcrun metal`, a tool
+# that only ships inside Xcode's command line tools. Building them on the first
+# launch instead keeps the app buildable with just the macOS SDK, and costs a
+# few milliseconds once per run.
+#
+# `objc` is already in the tree through GPUI's own Cocoa layer; naming it
+# directly lets the app hand `NSApplication` its Dock icon, which GPUI has no
+# API for.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2", features = ["runtime_shaders"] }
+objc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
