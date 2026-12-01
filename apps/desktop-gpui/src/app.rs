@@ -3714,10 +3714,25 @@ impl DiskApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(px(10.5))
-                    .text_color(theme::text())
-                    .child(short_name(&row.node.name, 40)),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(theme::text())
+                            .child(short_name(&row.node.name, 26)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(9.0))
+                            .text_color(theme::text_faint())
+                            .child(short_folder(file_folder(&row.node.path), 30)),
+                    ),
             )
             .child(
                 div()
