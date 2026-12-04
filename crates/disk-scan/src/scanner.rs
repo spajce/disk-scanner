@@ -10,6 +10,7 @@
 //! * single-directory chains (`a/b/c`) are merged into one arc,
 //! * a global node budget guarantees a bounded payload.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -22,7 +23,7 @@ use std::os::windows::ffi::OsStringExt;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::index::{Ages, Buckets, Category, FileIndex, ScanIndex};
+use crate::index::{Ages, Bucket, Buckets, Category, DirHit, FileIndex, ScanIndex};
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT` — junctions, mount points and friends.
 #[cfg(windows)]
@@ -55,6 +56,10 @@ const REST_FLOOR: f64 = 0.03;
 const FILE_FLOOR: u64 = 64 * 1024;
 /// At most this many file arcs per directory (the biggest ones).
 const MAX_FILE_SLICES: usize = 32;
+/// How many of the biggest folders the index ranks.
+pub const TOP_DIRS: usize = 2_000;
+/// How many empty folders the index lists.
+pub const EMPTY_DIRS: usize = 2_000;
 
 /// Live counters shared between the walker threads and the progress emitter.
 pub struct ScanCounters {
@@ -119,6 +124,10 @@ pub struct RawNode {
     pub direct_files: u64,
     pub dirs: u64,
     pub is_dir: bool,
+    /// Whether the volume let the walk read this folder. A folder it could not
+    /// open has no children and no way to tell whether it is empty, so
+    /// [`summarize`] treats it as unknown rather than as empty.
+    pub readable: bool,
     pub children: Vec<RawNode>,
 }
 
@@ -138,8 +147,12 @@ pub struct NodeDto {
 }
 
 /// Walk `root` and return the raw tree.
+///
+/// A caller that only draws the tree skips the folder ranking and the final
+/// pass over the index: those are only built by [`scan_indexed`] and its
+/// pausable twin.
 pub fn scan(root: &Path, cancel: &AtomicBool, counters: &ScanCounters) -> Result<RawNode, String> {
-    scan_indexed(root, cancel, counters).map(|(raw, _)| raw)
+    walk_volume(root, cancel, None, counters).map(|(raw, _)| raw)
 }
 
 /// [`scan`] plus the whole-scan file index behind the file and type views.
@@ -162,7 +175,7 @@ pub fn scan_pausable(
     pause: &AtomicBool,
     counters: &ScanCounters,
 ) -> Result<RawNode, String> {
-    scan_pausable_indexed(root, cancel, pause, counters).map(|(raw, _)| raw)
+    walk_volume(root, cancel, Some(pause), counters).map(|(raw, _)| raw)
 }
 
 /// [`scan_pausable`] with the file index.
@@ -181,6 +194,28 @@ fn scan_with(
     pause: Option<&AtomicBool>,
     counters: &ScanCounters,
 ) -> Result<(RawNode, ScanIndex), String> {
+    let (raw, index) = walk_volume(root, cancel, pause, counters)?;
+    let mut index = index.finish();
+    // The folder rankings are whole-tree facts: a folder's size is only final
+    // once its whole subtree has been read, which no worker knows. They are
+    // therefore built once, here, from the finished tree.
+    let (dirs, empty) = summarize(&raw);
+    index.dirs = dirs;
+    index.empty = empty;
+    Ok((raw, index))
+}
+
+/// Walk the volume and hand back the tree with the index its workers filled in.
+///
+/// Shared by the indexed and the tree-only entry points; the unfinished index
+/// is dropped by the latter, which is cheaper than the extra passes it would
+/// take to turn it into a [`ScanIndex`].
+fn walk_volume(
+    root: &Path,
+    cancel: &AtomicBool,
+    pause: Option<&AtomicBool>,
+    counters: &ScanCounters,
+) -> Result<(RawNode, FileIndex), String> {
     let meta = std::fs::metadata(root)
         .map_err(|err| format!("Cannot open {}: {}", root.display(), err))?;
     if !meta.is_dir() {
@@ -196,7 +231,7 @@ fn scan_with(
         Some(pool) => pool.install(walk_root),
         None => walk_root(),
     };
-    Ok((raw, index.finish()))
+    Ok((raw, index))
 }
 
 /// A private pool for the walk, or `None` to use rayon's global one.
@@ -341,6 +376,9 @@ struct Listing {
     buckets: Buckets,
     /// Last-write dates for every file in this directory.
     ages: Ages,
+    /// Per-extension totals, keyed by the packed key rather than a label, so
+    /// listing a directory allocates nothing for the extensions it meets.
+    exts: HashMap<u64, Bucket>,
     files_seen: u64,
     bytes: u64,
     errors: u64,
@@ -356,11 +394,23 @@ impl Listing {
             files: Vec::new(),
             buckets: Buckets::default(),
             ages: Ages::new(ages_base),
+            exts: HashMap::new(),
             files_seen: 0,
             bytes: 0,
             errors: 0,
         }
     }
+}
+
+/// Add one counted file to its extension's totals.
+///
+/// A zero-byte file is counted as a file and contributes no bytes, so the
+/// extension totals line up with the category buckets, which count it the same
+/// way. Kept out of the two listing loops so the two platforms cannot drift.
+fn add_ext(exts: &mut HashMap<u64, Bucket>, key: u64, size: u64) {
+    let slot = exts.entry(key).or_default();
+    slot.bytes = slot.bytes.saturating_add(size);
+    slot.files = slot.files.saturating_add(1);
 }
 
 /// Per-worker scratch space. A system drive has half a million directories,
@@ -528,6 +578,8 @@ fn read_dir_fast(
         FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
     };
 
+    use crate::index::ext_key_wide;
+
     // `\\?\C:\dir\*`: FindFirstFile rejects a trailing backslash, so the
     // wildcard supplies the last level.
     push_verbatim_wide(dir, &mut scratch.wide);
@@ -626,6 +678,11 @@ fn read_dir_fast(
                     listing.bytes += size;
                     listing.buckets.add(Category::of_wide(name), size);
                     listing.ages.add(modified, size);
+                    // Counted from the raw name, so a file too small or too
+                    // plain to earn a path still contributes to the breakdown.
+                    if let Some(key) = ext_key_wide(name) {
+                        add_ext(&mut listing.exts, key, size);
+                    }
                     if have_path {
                         index.offer(&joined, size, modified);
                     }
@@ -657,7 +714,10 @@ fn list_dir(
     links: &Mutex<std::collections::HashSet<(u64, u64)>>,
     index: &FileIndex,
 ) -> Option<Listing> {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+
+    use crate::index::ext_key_bytes;
 
     let mut listing = Listing::empty(index.ages_base());
 
@@ -708,6 +768,11 @@ fn list_dir(
         listing.bytes += size;
         listing.buckets.add(Category::of_path(&path), size);
         listing.ages.add(modified, size);
+        // The extension comes from the file name alone, so a file too small to
+        // earn a path in the tree still contributes to the breakdown.
+        if let Some(key) = path.file_name().and_then(|name| ext_key_bytes(name.as_bytes())) {
+            add_ext(&mut listing.exts, key, size);
+        }
         index.offer(&path, size, modified);
         if size >= FILE_FLOOR {
             listing.files.push((size, path));
@@ -772,10 +837,22 @@ fn walk(
         direct_files: 0,
         dirs: 0,
         is_dir: true,
+        // A folder the walk never got to ask about stays "readable": the flag
+        // says the volume refused the listing, not that the walk was stopped.
+        readable: true,
         children: Vec::new(),
     };
 
-    if depth > MAX_DEPTH || cancel.load(Ordering::Relaxed) {
+    // Too deep to walk, so nothing below this folder was measured. Mark it
+    // unreadable rather than empty: the empty-folder list must never offer to
+    // clean a folder whose contents were simply never seen.
+    if depth > MAX_DEPTH {
+        node.readable = false;
+        return node;
+    }
+    // A cancelled walk is thrown away by the caller, so its unvisited folders
+    // keep the flag and no list is built from them.
+    if cancel.load(Ordering::Relaxed) {
         return node;
     }
 
@@ -800,7 +877,10 @@ fn walk(
     let listing = match list_dir(dir, &counters.links, index) {
         Some(listing) => listing,
         None => {
-            // Not readable (protected, in use, ...) — skip silently but count it.
+            // Not readable (protected, in use, ...) — skip silently but count
+            // it. The flag tells `summarize` the folder has no known contents,
+            // so it is neither ranked nor mistaken for an empty one.
+            node.readable = false;
             counters.errors.fetch_add(1, Ordering::Relaxed);
             return node;
         }
@@ -820,6 +900,7 @@ fn walk(
     }
     index.add_buckets(&listing.buckets);
     index.add_ages(&listing.ages);
+    index.add_exts(&listing.exts);
 
     // Split whenever a directory actually branches. Rayon steals the work, so
     // deep trees get walked by every core instead of only the first few levels;
@@ -856,6 +937,9 @@ fn walk(
             direct_files: 1,
             dirs: 0,
             is_dir: false,
+            // A file leaf has no contents to read; it is never mistaken for an
+            // empty folder because `is_dir` is what `summarize` descends.
+            readable: true,
             children: Vec::new(),
         });
     }
@@ -872,6 +956,164 @@ fn walk(
     }
     node.children = children;
     node
+}
+
+/// The biggest folders and the empty ones, from a finished walk.
+///
+/// Both are whole-tree facts: a folder's size is not final until its whole
+/// subtree has been read, and no worker knows when that is. They are therefore
+/// computed once, after the walk has unwound, instead of being accumulated by
+/// the walker itself.
+///
+/// The raw tree deliberately keeps no display path per folder (a system drive
+/// has hundreds of thousands of them), so this runs in two passes. The first
+/// gathers nothing but the directory sizes, which is enough to find the
+/// [`TOP_DIRS`]-th biggest and turn it into a threshold. The second rebuilds
+/// the paths in one reusable buffer and allocates a [`DirHit`] only for the
+/// folders that will be listed.
+///
+/// A tree with fewer than [`TOP_DIRS`] readable folders has a threshold of
+/// zero, so every folder with bytes in it is ranked; zero-byte folders are
+/// left to the empty list instead of trailing the ranking on a small scan. On a
+/// bigger tree the threshold keeps the ranking to the folders that matter.
+///
+/// Everything is deterministic: sizes break ties by path and empty folders are
+/// listed by path, so two scans of the same volume produce the same lists even
+/// though the walk itself is scheduled in parallel.
+pub fn summarize(root: &RawNode) -> (Vec<DirHit>, Vec<DirHit>) {
+    let mut sizes = folder_sizes(root);
+    let keep = TOP_DIRS.max(1);
+    // Only the size of the last folder that can still be listed is needed, so
+    // a full sort of a volume's worth of sizes would be wasted work.
+    let threshold = if sizes.len() > keep {
+        let (_, cut, _) = sizes.select_nth_unstable_by(keep - 1, |left, right| right.cmp(left));
+        *cut
+    } else {
+        0
+    };
+
+    let mut dirs: Vec<DirHit> = Vec::new();
+    let mut empty: Vec<DirHit> = Vec::new();
+    // The scan root is never one of the results; the walk starts at its
+    // children. The buffer starts as the root's own display path, so the paths
+    // it grows use exactly the shape `child_path` gives the compacted tree.
+    let mut buffer = root.path.clone();
+    let mut stack = vec![Open::new(root, 0)];
+
+    loop {
+        let Some((node, next)) = stack.last().map(|frame| (frame.node, frame.next)) else {
+            break;
+        };
+        if next >= node.children.len() {
+            // Leaving a folder: cut its name back off the path.
+            if let Some(done) = stack.pop() {
+                buffer.truncate(done.restore);
+            }
+            continue;
+        }
+        let child = &node.children[next];
+        if let Some(frame) = stack.last_mut() {
+            frame.next += 1;
+        }
+        if !child.is_dir {
+            continue;
+        }
+        let restore = buffer.len();
+        push_path(&mut buffer, &child.name);
+        // A folder the volume refused to open has an unknown size and unknown
+        // contents: it can be neither ranked nor called empty.
+        if child.readable {
+            // A folder holding no bytes has no place in a list of the folders
+            // holding the most; on a small scan the threshold drops to zero and
+            // would otherwise let every empty folder trail the ranking.
+            if child.size > 0 && child.size >= threshold {
+                dirs.push(DirHit {
+                    path: buffer.clone(),
+                    size: child.size,
+                    files: child.files,
+                    dirs: child.dirs,
+                });
+            }
+            // Empty means nothing counted in it: no files of its own and no
+            // subdirectories, which in a walked tree leaves no children at
+            // all. `direct_files` is still checked, because a folder holding
+            // only tiny files has no leaves in the tree either.
+            if child.direct_files == 0 && child.children.is_empty() {
+                empty.push(DirHit {
+                    path: buffer.clone(),
+                    size: child.size,
+                    files: child.files,
+                    dirs: child.dirs,
+                });
+            }
+        }
+        stack.push(Open::new(child, restore));
+    }
+
+    // Explicit tie-breakers rather than the traversal order, so the lists read
+    // the same way whichever thread finished a branch first.
+    dirs.sort_unstable_by(|left, right| {
+        right
+            .size
+            .cmp(&left.size)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    dirs.truncate(TOP_DIRS);
+    empty.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    empty.truncate(EMPTY_DIRS);
+    (dirs, empty)
+}
+
+/// One folder the second pass of [`summarize`] is still descending through.
+///
+/// An explicit stack rather than recursion: depth is bounded by the filesystem,
+/// but volume folders can be deep enough to outgrow a thread's stack, and the
+/// list of open folders is cheap next to the tree itself.
+struct Open<'a> {
+    node: &'a RawNode,
+    /// Index of the next child to look at.
+    next: usize,
+    /// Length to cut the path buffer back to when this folder is left.
+    restore: usize,
+}
+
+impl<'a> Open<'a> {
+    fn new(node: &'a RawNode, restore: usize) -> Self {
+        Open {
+            node,
+            next: 0,
+            restore,
+        }
+    }
+}
+
+/// Every readable folder's size, root excluded.
+///
+/// Sizes only: the point of the first pass is that it never builds a path.
+fn folder_sizes(root: &RawNode) -> Vec<u64> {
+    let mut sizes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        for child in &node.children {
+            if !child.is_dir {
+                continue;
+            }
+            if child.readable {
+                sizes.push(child.size);
+            }
+            stack.push(child);
+        }
+    }
+    sizes
+}
+
+/// Append one name to the path buffer, matching [`child_path`] as it goes, so
+/// the second pass builds exactly the paths the compacted tree would have.
+fn push_path(buffer: &mut String, name: &str) {
+    if !buffer.is_empty() && !buffer.ends_with(std::path::MAIN_SEPARATOR) {
+        buffer.push(std::path::MAIN_SEPARATOR);
+    }
+    buffer.push_str(name);
 }
 
 /// Compact a raw tree into the payload the frontend draws.
@@ -1195,6 +1437,268 @@ mod tests {
     }
 
     #[test]
+    fn the_index_totals_every_extension_across_the_tree() {
+        let tree = TempTree::new("exts");
+        tree.file("notes.txt", 1024);
+        tree.file("sub/diary.txt", 4096);
+        tree.file("photo.JPG", 98_304);
+        tree.file("README", 512);
+        // Counted as a file, contributing no bytes: the totals have to line up
+        // with the category buckets, which count it the same way.
+        tree.file("empty.txt", 0);
+
+        let (_, index) =
+            scan_indexed(&tree.0, &AtomicBool::new(false), &ScanCounters::new()).unwrap();
+
+        let txt = index
+            .exts
+            .iter()
+            .find(|hit| hit.ext == "txt")
+            .expect("txt totals");
+        assert_eq!(txt.files, 3, "the zero-byte file is still a file");
+        assert_eq!(
+            txt.bytes,
+            on_disk(&tree.0.join("notes.txt")) + on_disk(&tree.0.join("sub").join("diary.txt")),
+            "a zero-byte file adds no bytes"
+        );
+        let jpg = index
+            .exts
+            .iter()
+            .find(|hit| hit.ext == "jpg")
+            .expect("the upper-case extension folds to lower case");
+        assert_eq!(jpg.files, 1);
+        assert_eq!(jpg.bytes, on_disk(&tree.0.join("photo.JPG")));
+        assert!(
+            !index.exts.iter().any(|hit| hit.ext.eq_ignore_ascii_case("readme")),
+            "an extension-less name has no extension total"
+        );
+
+        // Every file with a usable extension is in the breakdown, so the two
+        // totals differ by exactly the extension-less file.
+        let ext_files: u64 = index.exts.iter().map(|hit| hit.files).sum();
+        let ext_bytes: u64 = index.exts.iter().map(|hit| hit.bytes).sum();
+        assert_eq!(index.total().files - ext_files, 1);
+        assert_eq!(
+            index.total().bytes - ext_bytes,
+            on_disk(&tree.0.join("README"))
+        );
+    }
+
+    /// A hand-built folder, for the [`summarize`] tests. The walk's own output
+    /// would do, but the interesting cases (a folder the volume refused to
+    /// open, a known shape) are easier to state directly.
+    fn raw_dir(name: &str, size: u64) -> RawNode {
+        RawNode {
+            name: name.to_string(),
+            path: String::new(),
+            size,
+            files: 0,
+            direct_files: 1,
+            dirs: 0,
+            is_dir: true,
+            readable: true,
+            children: Vec::new(),
+        }
+    }
+
+    /// A hand-built file leaf, which neither list should ever contain.
+    fn raw_file(name: &str, size: u64) -> RawNode {
+        RawNode {
+            name: name.to_string(),
+            path: String::new(),
+            size,
+            files: 1,
+            direct_files: 1,
+            dirs: 0,
+            is_dir: false,
+            readable: true,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn summarize_ranks_folders_and_finds_the_genuinely_empty_ones() {
+        let root_path = if cfg!(windows) { "C:\\scan" } else { "/scan" };
+        let mut root = raw_dir("scan", 20_000);
+        root.path = root_path.to_string();
+        root.direct_files = 0;
+
+        let mut big = raw_dir("big", 10_000);
+        big.files = 4;
+        big.dirs = 1;
+        let mut inner = raw_dir("inner", 6_000);
+        inner.files = 2;
+        inner.direct_files = 2;
+        big.children.push(inner);
+        root.children.push(big);
+
+        let mut mid = raw_dir("mid", 4_000);
+        mid.files = 1;
+        root.children.push(mid);
+        let mut small = raw_dir("small", 100);
+        small.files = 1;
+        root.children.push(small);
+
+        // Empty folders in reverse order, so the listed order has to come from
+        // the sort rather than from the tree.
+        let mut z_vacant = raw_dir("z_vacant", 0);
+        z_vacant.direct_files = 0;
+        root.children.push(z_vacant);
+        let mut a_vacant = raw_dir("a_vacant", 0);
+        a_vacant.direct_files = 0;
+        root.children.push(a_vacant);
+
+        // A folder with a subdirectory is not empty, even though its child is.
+        let mut container = raw_dir("container", 0);
+        container.direct_files = 0;
+        let mut deep_vacant = raw_dir("deep_vacant", 0);
+        deep_vacant.direct_files = 0;
+        container.children.push(deep_vacant);
+        root.children.push(container);
+
+        // A folder the volume would not open: no known size, no known
+        // contents, so it is neither ranked nor called empty.
+        let mut locked = raw_dir("locked", 9_999);
+        locked.readable = false;
+        locked.direct_files = 0;
+        root.children.push(locked);
+
+        root.children.push(raw_file("loose.bin", 500));
+
+        let (dirs, empty) = summarize(&root);
+
+        let big_path = child_path(root_path, "big");
+        let inner_path = child_path(&big_path, "inner");
+        let mid_path = child_path(root_path, "mid");
+        let small_path = child_path(root_path, "small");
+        let a_path = child_path(root_path, "a_vacant");
+        let z_path = child_path(root_path, "z_vacant");
+        let deep_path = child_path(&child_path(root_path, "container"), "deep_vacant");
+        let locked_path = child_path(root_path, "locked");
+
+        assert_eq!(
+            dirs.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(),
+            vec![
+                big_path.as_str(),
+                inner_path.as_str(),
+                mid_path.as_str(),
+                small_path.as_str(),
+            ],
+            "biggest folder first, root excluded; zero-byte folders are not ranked"
+        );
+        assert_eq!(dirs[0].size, 10_000);
+        assert_eq!(dirs[0].files, 4);
+        assert_eq!(dirs[0].dirs, 1);
+        assert!(
+            dirs.iter()
+                .all(|hit| hit.path != root_path && hit.path != locked_path),
+            "the root is not ranked and an unreadable folder has no known size"
+        );
+
+        assert_eq!(
+            empty.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(),
+            vec![a_path.as_str(), deep_path.as_str(), z_path.as_str()],
+            "only readable folders with nothing at all in them, by path"
+        );
+        assert!(
+            empty
+                .iter()
+                .all(|hit| hit.size == 0 && hit.files == 0 && hit.dirs == 0),
+            "an empty folder has nothing to report"
+        );
+    }
+
+    #[test]
+    fn summarize_caps_both_lists_at_their_configured_lengths() {
+        let mut root = raw_dir("scan", 0);
+        root.path = "scan".to_string();
+        root.direct_files = 0;
+        // One folder more than the ranking can hold, each a byte bigger than
+        // the last: the last one to survive is therefore the TOP_DIRS-th
+        // biggest, not a tie at the cut.
+        for index in 0..(TOP_DIRS + 1) {
+            let mut child = raw_dir(&format!("d{index:05}"), index as u64 + 1);
+            child.direct_files = 1;
+            root.children.push(child);
+        }
+        // One more empty folder than the empty list can hold, and their names
+        // are already in sorted order, so the cut is the last one.
+        for index in 0..(EMPTY_DIRS + 1) {
+            let mut child = raw_dir(&format!("e{index:05}"), 0);
+            child.direct_files = 0;
+            root.children.push(child);
+        }
+
+        let (dirs, empty) = summarize(&root);
+
+        assert_eq!(dirs.len(), TOP_DIRS);
+        assert_eq!(
+            dirs.first().map(|hit| hit.size),
+            Some((TOP_DIRS + 1) as u64),
+            "the biggest folder survives the cut"
+        );
+        assert_eq!(
+            dirs.last().map(|hit| hit.size),
+            Some(2),
+            "the list stops at the TOP_DIRS-th biggest"
+        );
+        assert!(
+            dirs.iter().all(|hit| hit.path != "scan"),
+            "the root is never ranked"
+        );
+        assert_eq!(empty.len(), EMPTY_DIRS);
+        let first_empty = child_path("scan", "e00000");
+        let last_empty = child_path("scan", &format!("e{:05}", EMPTY_DIRS - 1));
+        assert_eq!(
+            empty.first().map(|hit| hit.path.as_str()),
+            Some(first_empty.as_str()),
+            "the empty list is by path"
+        );
+        assert_eq!(
+            empty.last().map(|hit| hit.path.as_str()),
+            Some(last_empty.as_str()),
+            "the empty list is capped after sorting, not during the walk"
+        );
+    }
+
+    #[test]
+    fn a_finished_scan_ranks_its_folders_and_lists_its_empty_ones() {
+        let tree = TempTree::new("summarize-walk");
+        tree.file("big/one.bin", 64 * 1024);
+        tree.file("big/two.bin", 32 * 1024);
+        tree.file("small/x.bin", 1024);
+        fs::create_dir_all(tree.0.join("vacant")).unwrap();
+
+        let (raw, index) =
+            scan_indexed(&tree.0, &AtomicBool::new(false), &ScanCounters::new()).unwrap();
+
+        let root_path = raw.path.clone();
+        let big_path = child_path(&root_path, "big");
+        assert!(
+            index.dirs.iter().all(|hit| hit.path != root_path),
+            "the scan root is not ranked"
+        );
+        assert_eq!(
+            index.dirs.first().map(|hit| hit.path.as_str()),
+            Some(big_path.as_str()),
+            "the biggest folder comes first, with a path from the root's own"
+        );
+        assert_eq!(
+            index.dirs[0].size,
+            raw.children
+                .iter()
+                .find(|child| child.name == "big")
+                .expect("the folder is in the tree")
+                .size
+        );
+
+        assert_eq!(index.empty.len(), 1, "only the vacant folder is empty");
+        assert_eq!(index.empty[0].path, child_path(&root_path, "vacant"));
+        assert_eq!(index.empty[0].files, 0);
+        assert_eq!(index.empty[0].dirs, 0);
+    }
+
+    #[test]
     fn an_empty_folder_is_not_an_error() {
         let tree = TempTree::new("empty");
         fs::create_dir_all(tree.0.join("vacant")).unwrap();
@@ -1205,6 +1709,10 @@ mod tests {
         assert_eq!(raw.size, 0);
         assert_eq!(raw.files, 0);
         assert_eq!(raw.children.len(), 1, "the folder stays in the tree");
+        assert!(
+            raw.children[0].readable,
+            "an empty folder is readable, it just has nothing in it"
+        );
         assert_eq!(
             counters.errors.load(Ordering::Relaxed),
             0,

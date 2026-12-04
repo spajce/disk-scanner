@@ -15,14 +15,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::index::{Ages, Bucket, Buckets, Category, FileHit, ScanIndex, AGE_SLOTS};
+use crate::index::{
+    Ages, Bucket, Buckets, Category, DirHit, ExtHit, FileHit, ScanIndex, AGE_SLOTS,
+};
 use crate::scanner::child_path;
 use crate::NodeDto;
 
 /// `DSKC` — disk cache. A file that does not start with this is not ours.
 const MAGIC: [u8; 4] = *b"DSKC";
 /// Bumped whenever the payload changes shape; a mismatch is a cache miss.
-const VERSION: u16 = 3;
+///
+/// Version 4 added the folder rankings and the extension totals after the age
+/// histogram. A version 3 file has none of those and would decode into a
+/// half-filled index, so it is simply a miss and the volume is walked again.
+const VERSION: u16 = 4;
 /// Deepest chain the encoder will write or read. `to_dto` caps the tree far
 /// below this, so only a corrupt file can reach it.
 const MAX_DEPTH: usize = 64;
@@ -32,6 +38,10 @@ const MAX_TEXT: u32 = 65_536;
 const MAX_NODES: u32 = 20_000_000;
 /// Largest number of files accepted from a file, to bound a corrupt header.
 const MAX_FILES: u32 = 200_000;
+/// Largest number of index rows accepted from a file, to bound a corrupt
+/// header. Every folder and extension list the walk can produce is far shorter
+/// than this, and a count is the only thing a damaged row can claim.
+const MAX_INDEX_ROWS: u32 = 20_000;
 
 /// What a finished scan is worth remembering, apart from the tree itself.
 pub struct ScanMeta {
@@ -331,7 +341,8 @@ fn encode(out: &mut Vec<u8>, meta: &ScanMeta, tree: &NodeDto, index: &ScanIndex)
     encode_index(out, index);
 }
 
-/// The file index: one slot per category, then the two file lists.
+/// The file index: one slot per category, the two file lists, the age
+/// histogram, then the folder rankings and the extension totals.
 ///
 /// A list is sorted by size before it is written, so the reader can keep the
 /// order and the view has nothing to sort on load.
@@ -355,12 +366,37 @@ fn encode_index(out: &mut Vec<u8>, index: &ScanIndex) {
         put_u64(out, bucket.bytes);
         put_u64(out, bucket.files);
     }
+    encode_dirs(out, &index.dirs);
+    encode_dirs(out, &index.empty);
+    encode_exts(out, &index.exts);
 }
 
 fn encode_hit(out: &mut Vec<u8>, hit: &FileHit) {
     put_u64(out, hit.size);
     put_u64(out, hit.modified as u64);
     put_str(out, &hit.path);
+}
+
+/// One folder row: the path the views show, then the same numbers the tree
+/// would report for the folder.
+fn encode_dirs(out: &mut Vec<u8>, dirs: &[DirHit]) {
+    put_u32(out, dirs.len() as u32);
+    for hit in dirs {
+        put_str(out, &hit.path);
+        put_u64(out, hit.size);
+        put_u64(out, hit.files);
+        put_u64(out, hit.dirs);
+    }
+}
+
+/// One extension row: the lower-case label without its dot, and its totals.
+fn encode_exts(out: &mut Vec<u8>, exts: &[ExtHit]) {
+    put_u32(out, exts.len() as u32);
+    for hit in exts {
+        put_str(out, &hit.ext);
+        put_u64(out, hit.bytes);
+        put_u64(out, hit.files);
+    }
 }
 
 /// One node, pre-order, with `parent` supplied by the caller so the path can be
@@ -457,11 +493,17 @@ fn decode_index(reader: &mut Reader<'_>) -> Option<ScanIndex> {
         let files = reader.u64()?;
         ages.set_slot(slot, Bucket { bytes, files });
     }
+    let dirs = decode_dirs(reader)?;
+    let empty = decode_dirs(reader)?;
+    let exts = decode_exts(reader)?;
     Some(ScanIndex {
         files,
         big,
         buckets,
         ages,
+        dirs,
+        empty,
+        exts,
     })
 }
 
@@ -480,6 +522,47 @@ fn decode_hits(reader: &mut Reader<'_>) -> Option<Vec<FileHit>> {
             size,
             modified,
         });
+    }
+    Some(hits)
+}
+
+/// The folder rows of one list, at most `MAX_INDEX_ROWS` of them.
+///
+/// A count over the bound means the file is damaged or written by a format this
+/// build does not know; both are a cache miss, so the count is checked before
+/// anything is reserved.
+fn decode_dirs(reader: &mut Reader<'_>) -> Option<Vec<DirHit>> {
+    let count = reader.u32()?;
+    if count > MAX_INDEX_ROWS {
+        return None;
+    }
+    let mut hits = Vec::with_capacity(count.min(4096) as usize);
+    for _ in 0..count {
+        let path = reader.string()?;
+        let size = reader.u64()?;
+        let files = reader.u64()?;
+        let dirs = reader.u64()?;
+        hits.push(DirHit {
+            path,
+            size,
+            files,
+            dirs,
+        });
+    }
+    Some(hits)
+}
+
+fn decode_exts(reader: &mut Reader<'_>) -> Option<Vec<ExtHit>> {
+    let count = reader.u32()?;
+    if count > MAX_INDEX_ROWS {
+        return None;
+    }
+    let mut hits = Vec::with_capacity(count.min(4096) as usize);
+    for _ in 0..count {
+        let ext = reader.string()?;
+        let bytes = reader.u64()?;
+        let files = reader.u64()?;
+        hits.push(ExtHit { ext, bytes, files });
     }
     Some(hits)
 }
@@ -624,6 +707,33 @@ mod tests {
             }],
             buckets,
             ages,
+            // Both folder lists and the extension totals are part of the
+            // snapshot, so the fixture carries a row for each and the
+            // round-trip assertion below covers all three.
+            dirs: vec![DirHit {
+                path: "C:\\Users".to_string(),
+                size: 3072,
+                files: 2,
+                dirs: 1,
+            }],
+            empty: vec![DirHit {
+                path: "C:\\Users\\vacant".to_string(),
+                size: 0,
+                files: 0,
+                dirs: 0,
+            }],
+            exts: vec![
+                ExtHit {
+                    ext: "mp4".to_string(),
+                    bytes: 3072,
+                    files: 1,
+                },
+                ExtHit {
+                    ext: "txt".to_string(),
+                    bytes: 1024,
+                    files: 1,
+                },
+            ],
         }
     }
 
@@ -691,6 +801,21 @@ mod tests {
             sample_index().ages,
             "the age histogram is part of the snapshot"
         );
+        assert_eq!(
+            read.index.dirs,
+            sample_index().dirs,
+            "the folder ranking is part of the snapshot"
+        );
+        assert_eq!(
+            read.index.empty,
+            sample_index().empty,
+            "the empty folder list is part of the snapshot"
+        );
+        assert_eq!(
+            read.index.exts,
+            sample_index().exts,
+            "the extension totals are part of the snapshot"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -751,12 +876,23 @@ mod tests {
 
         // Right magic, wrong version: a file from an older release.
         let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&(VERSION + 1).to_le_bytes());
+        bytes.extend_from_slice(&(VERSION - 1).to_le_bytes());
         bytes.extend_from_slice(&[0u8; 64]);
         fs::write(&path, &bytes).unwrap();
         assert!(load(&dir, "C:\\").is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lying_row_count_is_a_miss_not_an_allocation() {
+        // A damaged header is the only way a count over the index bound can
+        // appear; it must be rejected before anything is reserved for it.
+        let bytes = (MAX_INDEX_ROWS + 1).to_le_bytes();
+        let mut reader = Reader { bytes: &bytes, at: 0 };
+        assert!(decode_dirs(&mut reader).is_none());
+        let mut reader = Reader { bytes: &bytes, at: 0 };
+        assert!(decode_exts(&mut reader).is_none());
     }
 
     #[test]
