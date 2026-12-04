@@ -21,7 +21,7 @@ use gpui::{
 use disk_scan::{
     find_duplicates, list_drives, scan_pausable_indexed, to_dto, Ages, Category, DriveInfo,
     DupGroup, DuplicateScan, FileHit, HistoryPoint, ScanCounters, ScanIndex, ScanMeta, AGE_OLDER,
-    AGE_UNKNOWN,
+    AGE_UNKNOWN, TOP_EXTS,
 };
 
 use crate::model::{
@@ -170,6 +170,12 @@ const FILE_FOLDER_W: f32 = 320.0;
 const FILE_SIZE_W: f32 = 84.0;
 const FILE_DATE_W: f32 = 116.0;
 const FILE_KIND_W: f32 = 92.0;
+// Folders view: the two scan-wide lists share one table shape.
+const FOLDER_ROW_H: f32 = 24.0;
+const FOLDER_HEADER_H: f32 = 24.0;
+const FOLDER_PATH_W: f32 = 300.0;
+const FOLDER_SIZE_W: f32 = 92.0;
+const FOLDER_COUNT_W: f32 = 70.0;
 
 // A whole drive can hold thousands of duplicate sets. Show the ones holding the
 // most space and say how many were left out, instead of building every row.
@@ -373,6 +379,7 @@ struct ReportData {
     bytes: u64,
     files: u64,
     kinds: Vec<(String, u64, u64)>,
+    exts: Vec<(String, u64, u64)>,
     bands: Vec<(String, u64, u64)>,
     folders: Vec<(String, u64)>,
     largest: Vec<FileHit>,
@@ -407,6 +414,76 @@ enum FileSort {
     Kind,
 }
 
+/// Folders view: which of the two scan-wide folder lists is showing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FolderMode {
+    /// The folders holding the most bytes anywhere in the scan.
+    Largest,
+    /// Folders with no files and no subfolders in them.
+    Empty,
+}
+
+impl FolderMode {
+    fn label(self) -> &'static str {
+        match self {
+            FolderMode::Largest => "Largest",
+            FolderMode::Empty => "Empty",
+        }
+    }
+}
+
+/// One row of the Folders view, detached from the index so the paint closure
+/// can clone it without borrowing the app.
+#[derive(Clone, Debug)]
+struct FolderRow {
+    path: String,
+    name: String,
+    folder: String,
+    size: u64,
+    files: u64,
+    dirs: u64,
+}
+
+impl FolderRow {
+    fn of(hit: &disk_scan::DirHit) -> Self {
+        FolderRow {
+            path: hit.path.clone(),
+            name: file_name(&hit.path).to_string(),
+            folder: file_folder(&hit.path).to_string(),
+            size: hit.size,
+            files: hit.files,
+            dirs: hit.dirs,
+        }
+    }
+}
+
+/// Files view: the slice of the scan the table is narrowed to, picked from the
+/// Types view. A category covers several extensions, an extension is one exact
+/// suffix, so they stay separate filters rather than a text query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileFilter {
+    Category(Category),
+    /// Lower-case, without the leading dot.
+    Extension(String),
+}
+
+impl FileFilter {
+    fn label(&self) -> String {
+        match self {
+            FileFilter::Category(category) => category.label().to_string(),
+            FileFilter::Extension(extension) => format!(".{extension}"),
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        let name = file_name(path);
+        match self {
+            FileFilter::Category(category) => Category::of_name(name) == *category,
+            FileFilter::Extension(extension) => extension_of(name) == *extension,
+        }
+    }
+}
+
 /// Files view: which of the scan's files are listed, and in what order.
 ///
 /// The table holds indices into [`ScanIndex::files`] rather than copies: the
@@ -415,8 +492,12 @@ enum FileSort {
 struct FileTable {
     sort: FileSort,
     ascending: bool,
-    /// A kind picked in the Types view, or `None` for the whole scan.
-    filter: Option<Category>,
+    /// A kind or an extension picked in the Types view, or `None` for the whole
+    /// scan.
+    filter: Option<FileFilter>,
+    /// What was typed into the search box, lower-cased once so a frame never
+    /// folds every path again.
+    query: String,
     rows: Vec<usize>,
 }
 
@@ -428,6 +509,7 @@ impl Default for FileTable {
             sort: FileSort::Size,
             ascending: false,
             filter: None,
+            query: String::new(),
             rows: Vec::new(),
         }
     }
@@ -632,8 +714,21 @@ pub struct DiskApp {
     file_selected: Option<String>,
     /// Files view: the row last pressed, for the double-click window.
     file_clicked: Option<(String, Instant)>,
+    /// The search box has the keyboard: every typed character narrows the list
+    /// instead of reaching the app's shortcuts.
+    search_editing: bool,
     /// Files view: where the table is scrolled to.
     file_scroll: UniformListScrollHandle,
+    /// Folders view: the ranked list or the empty folders.
+    folders_mode: FolderMode,
+    /// Folders view: the folder the toolbar acts on.
+    folder_selected: Option<String>,
+    /// Folders view: the row last pressed, for the double-click window.
+    folder_clicked: Option<(String, Instant)>,
+    /// Folders view: where the list is scrolled to.
+    folder_scroll: UniformListScrollHandle,
+    /// Types view: extensions instead of the eleven broad kinds.
+    types_ext: bool,
     /// A delete changed the type totals; say so instead of showing numbers that
     /// no longer add up until the next full walk.
     types_stale: bool,
@@ -776,7 +871,13 @@ impl DiskApp {
             files_dirty: true,
             file_selected: None,
             file_clicked: None,
+            search_editing: false,
             file_scroll: UniformListScrollHandle::new(),
+            folders_mode: FolderMode::Largest,
+            folder_selected: None,
+            folder_clicked: None,
+            folder_scroll: UniformListScrollHandle::new(),
+            types_ext: false,
             types_stale: false,
             baseline,
             history: Vec::new(),
@@ -1859,29 +1960,49 @@ impl DiskApp {
         let mut files = index.files.clone();
         let before = files.len();
         files.retain(|hit| !gone(&hit.path));
-        if files.len() != before {
-            let mut big = index.big.clone();
-            big.retain(|hit| !gone(&hit.path));
-            self.index = Some(Arc::new(ScanIndex {
-                files,
-                big,
-                buckets: index.buckets.clone(),
-                ages: index.ages,
-            }));
-            self.files_dirty = true;
-            self.types_stale = true;
-            if let Some(scan) = self.dupes.clone() {
-                // The deleted copies are gone, and a set that is down to one
-                // copy is not a duplicate any more.
-                self.dupes = Some(Arc::new(prune_duplicate_copies(&scan, target)));
-            }
-            if self
-                .file_selected
-                .as_deref()
-                .is_some_and(|path| is_inside(target, path))
-            {
-                self.file_selected = None;
-            }
+        // The folder rankings live in the same index, so the deleted subtree
+        // has to leave those lists too; the sizes of its ancestors are only
+        // corrected by the next full walk, which `types_stale` admits on screen.
+        let mut dirs = index.dirs.clone();
+        let dirs_before = dirs.len();
+        dirs.retain(|hit| !gone(&hit.path));
+        let mut empty = index.empty.clone();
+        let empty_before = empty.len();
+        empty.retain(|hit| !gone(&hit.path));
+        if files.len() == before && dirs.len() == dirs_before && empty.len() == empty_before {
+            return;
+        }
+        let mut big = index.big.clone();
+        big.retain(|hit| !gone(&hit.path));
+        self.index = Some(Arc::new(ScanIndex {
+            files,
+            big,
+            buckets: index.buckets.clone(),
+            ages: index.ages,
+            dirs,
+            empty,
+            exts: index.exts.clone(),
+        }));
+        self.files_dirty = true;
+        self.types_stale = true;
+        if self
+            .folder_selected
+            .as_deref()
+            .is_some_and(|path| gone(path))
+        {
+            self.folder_selected = None;
+        }
+        if let Some(scan) = self.dupes.clone() {
+            // The deleted copies are gone, and a set that is down to one
+            // copy is not a duplicate any more.
+            self.dupes = Some(Arc::new(prune_duplicate_copies(&scan, target)));
+        }
+        if self
+            .file_selected
+            .as_deref()
+            .is_some_and(|path| is_inside(target, path))
+        {
+            self.file_selected = None;
         }
     }
 
@@ -1953,14 +2074,17 @@ impl DiskApp {
             self.files.rows.clear();
             return;
         };
-        let filter = self.files.filter;
+        let filter = self.files.filter.clone();
+        let query = self.files.query.clone();
         let mut rows: Vec<usize> = index
             .files
             .iter()
             .enumerate()
-            .filter(|(_, hit)| match filter {
-                Some(category) => Category::of_name(file_name(&hit.path)) == category,
-                None => true,
+            .filter(|(_, hit)| {
+                filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches(&hit.path))
+                    && matches_query(&hit.path, &query)
             })
             .map(|(offset, _)| offset)
             .collect();
@@ -1998,17 +2122,81 @@ impl DiskApp {
         cx.notify();
     }
 
-    /// Show one kind of file in the Files view, or every file again.
-    fn filter_files(&mut self, category: Option<Category>, cx: &mut Context<Self>) {
-        self.files.filter = category;
+    /// Show one kind or one extension of file in the Files view, or every file
+    /// again.
+    fn filter_files(&mut self, filter: Option<FileFilter>, cx: &mut Context<Self>) {
+        self.files.filter = filter;
         self.files.sort = FileSort::Size;
         self.files.ascending = false;
         self.files_dirty = true;
+        self.search_editing = false;
         if self.view != View::Files {
             self.view = View::Files;
             save_view(self.view);
         }
         cx.notify();
+    }
+
+    /// Start typing in the Files search box. The query is kept when the box is
+    /// left, so a click elsewhere only takes the keyboard back.
+    fn begin_search(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Files {
+            self.view = View::Files;
+            save_view(self.view);
+        }
+        self.search_editing = true;
+        self.dupes_visible = false;
+        cx.notify();
+    }
+
+    /// One keystroke of the search box. Returns whether the key was consumed,
+    /// so the caller can leave the app's shortcuts alone while typing.
+    fn search_key(&mut self, event: &KeyDownEvent) -> bool {
+        if !self.search_editing || self.view != View::Files {
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if self.files.query.is_empty() {
+                    self.search_editing = false;
+                } else {
+                    self.files.query.clear();
+                    self.files_dirty = true;
+                }
+            }
+            "enter" => self.search_editing = false,
+            "backspace" => {
+                if self.files.query.pop().is_some() {
+                    self.files_dirty = true;
+                }
+            }
+            "delete" => {
+                if !self.files.query.is_empty() {
+                    self.files.query.clear();
+                    self.files_dirty = true;
+                }
+            }
+            _ => {
+                let modifiers = event.keystroke.modifiers;
+                if modifiers.control || modifiers.alt || modifiers.platform {
+                    return false;
+                }
+                if let Some(text) = &event.keystroke.key_char {
+                    // Only printable characters: `key_char` also carries
+                    // whatever an input method hands over for a dead key.
+                    if text.chars().any(|ch| !ch.is_control()) {
+                        self.files.query.push_str(&text.to_lowercase());
+                        self.files_dirty = true;
+                        return true;
+                    }
+                }
+                // Arrows, Tab and the function keys are swallowed while the
+                // box has the keyboard: otherwise the up arrow would leave the
+                // folder from under a half-typed query.
+                return true;
+            }
+        }
+        true
     }
 
     /// The selected file, if the selection still names a listed file.
@@ -2450,7 +2638,8 @@ impl DiskApp {
             self.rebuild_files();
         }
         let shown = self.files.rows.len();
-        let filter = self.files.filter;
+        let filter = self.files.filter.clone();
+        let query = self.files.query.clone();
         let selected = self.selected_file();
         let scroll = self.file_scroll.clone();
         let total_bytes = self
@@ -2463,6 +2652,28 @@ impl DiskApp {
             .as_ref()
             .map(|index| index.total().files)
             .unwrap_or(0);
+        let listed_files = self
+            .index
+            .as_ref()
+            .map(|index| index.files.len())
+            .unwrap_or(0);
+        // A narrowed list carries its own bytes; only the unfiltered list can
+        // quote the scan's total without lying about what is on screen.
+        let shown_bytes = if query.is_empty() && filter.is_none() {
+            total_bytes
+        } else {
+            self.index
+                .as_ref()
+                .map(|index| {
+                    self.files
+                        .rows
+                        .iter()
+                        .filter_map(|&row| index.files.get(row))
+                        .map(|hit| hit.size)
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
 
         let processor = cx.processor(
             move |this: &mut Self,
@@ -2513,13 +2724,21 @@ impl DiskApp {
         };
         let count = if dupes_mode {
             dupes_count
+        } else if !query.is_empty() {
+            format!(
+                "{} of {} listed files match “{}” · {}",
+                theme::format_count(shown as u64),
+                theme::format_count(listed_files as u64),
+                query,
+                theme::format_bytes(shown_bytes)
+            )
         } else {
-            match filter {
-                Some(category) => format!(
+            match &filter {
+                Some(filter) => format!(
                     "{} {} files · {}",
                     theme::format_count(shown as u64),
-                    category.label().to_lowercase(),
-                    theme::format_bytes(total_bytes)
+                    filter.label().to_lowercase(),
+                    theme::format_bytes(shown_bytes)
                 ),
                 None if shown as u64 >= total_files => format!(
                     "{} files · {}",
@@ -2557,7 +2776,7 @@ impl DiskApp {
                     .child(count),
             )
             .child(div().flex_1());
-        if let Some(category) = filter.filter(|_| !dupes_mode) {
+        if let Some(filter) = filter.as_ref().filter(|_| !dupes_mode) {
             title = title.child(
                 div()
                     .id("files-clear-filter")
@@ -2573,7 +2792,7 @@ impl DiskApp {
                     .text_color(theme::text())
                     .hover(|style| style.bg(theme::surface_alt()))
                     .on_click(cx.listener(|this, _, _, cx| this.filter_files(None, cx)))
-                    .child(format!("{} ✕", category.label())),
+                    .child(format!("{} ✕", filter.label())),
             );
         }
         let (dupes_label, dupes_id, dupes_active) = if self.dupes_running {
@@ -2630,6 +2849,9 @@ impl DiskApp {
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme::hairline());
+        if !dupes_mode {
+            actions = actions.child(self.files_search_box(cx));
+        }
         match &selected {
             Some(hit) => {
                 actions = actions
@@ -2684,7 +2906,9 @@ impl DiskApp {
                 .justify_center()
                 .text_size(px(11.5))
                 .text_color(theme::text_dim())
-                .child(if filter.is_some() {
+                .child(if !query.is_empty() {
+                    "No file name or folder matches the search."
+                } else if filter.is_some() {
                     "No files of this kind in the scan."
                 } else {
                     "The scan did not find any files."
@@ -2757,6 +2981,92 @@ impl DiskApp {
                     .child(footer_right),
             )
             .into_any_element()
+    }
+
+    /// The Files search box. It only draws the field; keystrokes are taken by
+    /// the window's root handler while `search_editing` is set, which is what
+    /// lets one focus handle serve every view and keeps the app's shortcuts
+    /// working everywhere else.
+    fn files_search_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing = self.search_editing;
+        let query = self.files.query.clone();
+        let placeholder = query.is_empty();
+        let text = if placeholder && !editing {
+            "Search name or path…".to_string()
+        } else if editing {
+            format!("{query}|")
+        } else {
+            query.clone()
+        };
+        let mut box_ = div()
+            .id("files-search")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .w(px(214.0))
+            .h(px(24.0))
+            .flex_shrink_0()
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .bg(theme::surface_alt())
+            .border_1()
+            .border_color(if editing {
+                theme::accent()
+            } else {
+                theme::hairline()
+            })
+            .cursor_pointer()
+            // A press inside the field keeps the keyboard where it is; the
+            // root's press handler, which takes typing away again, is stopped
+            // before it sees this one.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.search_editing = true;
+                    this.dupes_visible = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_faint())
+                    .child("⌕"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .text_color(if placeholder && !editing {
+                        theme::text_faint()
+                    } else {
+                        theme::text()
+                    })
+                    .child(text),
+            );
+        if !query.is_empty() {
+            box_ = box_.child(
+                div()
+                    .id("files-search-clear")
+                    .flex_shrink_0()
+                    .px(px(2.0))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .text_color(theme::text_faint())
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.files.query.clear();
+                        this.files_dirty = true;
+                        cx.notify();
+                    }))
+                    .child("✕"),
+            );
+        }
+        box_
     }
 
     fn files_header(&self, cx: &mut Context<Self>) -> Div {
@@ -2942,6 +3252,528 @@ impl DiskApp {
         .into_any_element()
     }
 
+    // ---------------------------------------------------------------- folders
+
+    /// Every row of the open list, for the CSV export. The view itself walks
+    /// the index in its paint closure instead, so a frame only clones the rows
+    /// it actually paints.
+    fn folder_rows(&self) -> Vec<FolderRow> {
+        let Some(index) = self.index.as_ref() else {
+            return Vec::new();
+        };
+        match self.folders_mode {
+            FolderMode::Largest => index.dirs.iter().map(FolderRow::of).collect(),
+            FolderMode::Empty => index.empty.iter().map(FolderRow::of).collect(),
+        }
+    }
+
+    /// Swap between the two lists. A selection belongs to the list it was made
+    /// in, so it is dropped with the switch.
+    fn set_folder_mode(&mut self, mode: FolderMode, cx: &mut Context<Self>) {
+        if self.folders_mode == mode {
+            return;
+        }
+        self.folders_mode = mode;
+        self.folder_selected = None;
+        self.folder_clicked = None;
+        cx.notify();
+    }
+
+    /// The tree node a ranked folder path stands for, when the compacted tree
+    /// still carries it: the biggest folders almost always do, an empty folder
+    /// usually does not.
+    fn folder_node(&self, path: &str) -> Option<Arc<Node>> {
+        let tree = self.tree.as_ref()?;
+        find_dir(tree, path).or_else(|| nearest_below(tree, path))
+    }
+
+    fn selected_folder(&self) -> Option<FolderRow> {
+        let path = self.folder_selected.as_deref()?;
+        let index = self.index.as_ref()?;
+        let hits = match self.folders_mode {
+            FolderMode::Largest => &index.dirs,
+            FolderMode::Empty => &index.empty,
+        };
+        hits.iter()
+            .find(|hit| hit.path.eq_ignore_ascii_case(path))
+            .map(FolderRow::of)
+    }
+
+    /// A press on a folder row: select it, and open it on a second press.
+    fn pick_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let double = self.folder_clicked.as_ref().is_some_and(|(last, at)| {
+            now.duration_since(*at) <= DETAIL_DOUBLE_CLICK && last.eq_ignore_ascii_case(&path)
+        });
+        self.folder_selected = Some(path.clone());
+        self.folder_clicked = Some((path.clone(), now));
+        if double {
+            self.open_folder(&path, cx);
+        }
+        cx.notify();
+    }
+
+    /// Show a ranked folder in the details table. The compacted tree drops
+    /// folders too small to draw, and an empty folder is always dropped; for
+    /// those the file manager is the only honest destination.
+    fn open_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        match self.folder_node(path) {
+            Some(node) => {
+                if self.view != View::Details {
+                    self.view = View::Details;
+                    save_view(self.view);
+                }
+                self.set_focus(node, cx);
+            }
+            None => {
+                let _ = crate::sys::reveal(path, true);
+                self.note = Some(format!(
+                    "{} is not in the chart tree; revealed it instead.",
+                    short_name(path, 42)
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    fn reveal_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let _ = crate::sys::reveal(path, true);
+        self.note = Some(format!("Revealed {}", short_name(path, 44)));
+        cx.notify();
+    }
+
+    /// Delete the selected folder through the same confirmation the chart and
+    /// the details table use. A folder the compacted tree dropped (every empty
+    /// one, by definition) still has a path, a name and its counts in the
+    /// ranking, which is all the confirmation needs; pruning the tree and the
+    /// index afterwards keeps the views consistent after the move.
+    fn delete_selected_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_folder() else {
+            return;
+        };
+        let node = match self.tree.clone().and_then(|tree| find_dir(&tree, &row.path)) {
+            Some(node) => node,
+            None => Arc::new(Node {
+                name: row.name.clone(),
+                path: row.path.clone(),
+                size: row.size,
+                files: row.files,
+                dirs: row.dirs,
+                kind: Kind::Dir,
+                children: Vec::new(),
+            }),
+        };
+        self.ask_delete(node, cx);
+    }
+
+    /// Write the visible folder list to a CSV, like the Files view does.
+    fn export_folders(&mut self, cx: &mut Context<Self>) {
+        let rows = self.folder_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let name = format!(
+            "disk-scanner-folders-{}.csv",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|since| since.as_secs())
+                .unwrap_or(0)
+        );
+        let path = export_dir().join(name);
+        let written = path.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { write_folder_csv(&path, &rows) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.note = Some(match outcome {
+                    Ok(()) => format!("Wrote {}", short_name(&written.display().to_string(), 48)),
+                    Err(error) => format!("Could not write the CSV: {error}"),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn folder_mode_button(&self, mode: FolderMode, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.folders_mode == mode;
+        div()
+            .id(SharedString::from(format!("folder-mode-{}", mode.label())))
+            .px(px(9.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(if active {
+                theme::accent_soft()
+            } else {
+                theme::surface_alt()
+            })
+            .text_color(if active {
+                theme::text()
+            } else {
+                theme::text_dim()
+            })
+            .hover(|style| style.bg(theme::surface_alt()).text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_folder_mode(mode, cx)))
+            .child(mode.label())
+    }
+
+    fn folder_header(&self, largest: bool) -> Div {
+        let mut header = div()
+            .flex()
+            .items_center()
+            .h(px(FOLDER_HEADER_H))
+            .flex_shrink_0()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .text_size(px(9.5))
+            .text_color(theme::text_faint())
+            .child(div().flex_1().min_w_0().child("Name"))
+            .child(
+                div()
+                    .w(px(FOLDER_PATH_W))
+                    .flex_shrink_0()
+                    .child("Folder"),
+            );
+        if largest {
+            header = header
+                .child(
+                    div()
+                        .w(px(FOLDER_SIZE_W))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("Size"),
+                )
+                .child(
+                    div()
+                        .w(px(FOLDER_COUNT_W))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("Files"),
+                )
+                .child(
+                    div()
+                        .w(px(FOLDER_COUNT_W))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("Folders"),
+                );
+        }
+        header
+    }
+
+    /// One row of the folder table. Sizes and counts only mean something in the
+    /// ranking, so the empty list shows just the name and where it lives.
+    fn folder_row(
+        row: usize,
+        folder: &FolderRow,
+        largest: bool,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let path = folder.path.clone();
+        let right_click = folder.path.clone();
+        let mut line = div()
+            .id(SharedString::from(format!("folder-row-{row}")))
+            .h(px(FOLDER_ROW_H))
+            .flex_shrink_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .cursor_pointer()
+            .bg(if selected {
+                theme::accent_soft()
+            } else {
+                theme::surface()
+            })
+            .text_size(px(11.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    this.pick_folder(path.clone(), cx);
+                }),
+            );
+        if !selected {
+            line = line.hover(|style| style.bg(theme::surface_alt()));
+        }
+        line = line
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::text())
+                    .child(folder.name.clone()),
+            )
+            .child(
+                div()
+                    .w(px(FOLDER_PATH_W))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_size(px(10.0))
+                    .text_color(theme::text_faint())
+                    .child(short_folder(&folder.folder, 46)),
+            );
+        if largest {
+            line = line
+                .child(
+                    div()
+                        .w(px(FOLDER_SIZE_W))
+                        .flex_shrink_0()
+                        .text_right()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(theme::format_bytes(folder.size)),
+                )
+                .child(
+                    div()
+                        .w(px(FOLDER_COUNT_W))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_dim())
+                        .child(theme::format_count(folder.files)),
+                )
+                .child(
+                    div()
+                        .w(px(FOLDER_COUNT_W))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(px(10.0))
+                        .text_color(theme::text_dim())
+                        .child(theme::format_count(folder.dirs)),
+                );
+        }
+        line.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, _, cx| {
+                this.folder_selected = Some(right_click.clone());
+                cx.notify();
+                this.shell_menu(right_click.clone(), cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    /// The two scan-wide folder lists: the folders holding the most space, and
+    /// the ones holding nothing at all.
+    fn folders_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.index.is_none() {
+            return self
+                .waiting_card("Folders", &self.waiting_message())
+                .into_any_element();
+        }
+        let index = self
+            .index
+            .clone()
+            .expect("the view checked for an index above");
+        let largest = self.folders_mode == FolderMode::Largest;
+        let shown = match self.folders_mode {
+            FolderMode::Largest => index.dirs.len(),
+            FolderMode::Empty => index.empty.len(),
+        };
+        let selected = self.folder_selected.clone();
+        let scroll = self.folder_scroll.clone();
+        let count = match self.folders_mode {
+            FolderMode::Largest => format!(
+                "{} folders · biggest first",
+                theme::format_count(shown as u64)
+            ),
+            FolderMode::Empty => format!(
+                "{} empty folders",
+                theme::format_count(shown as u64)
+            ),
+        };
+        let stale = self.types_stale;
+
+        let processor = cx.processor(
+            move |this: &mut Self,
+                  range: std::ops::Range<usize>,
+                  _window: &mut Window,
+                  cx: &mut Context<Self>| {
+                let hits = match this.folders_mode {
+                    FolderMode::Largest => &index.dirs,
+                    FolderMode::Empty => &index.empty,
+                };
+                let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
+                for slot in range {
+                    let Some(hit) = hits.get(slot) else {
+                        continue;
+                    };
+                    let folder = FolderRow::of(hit);
+                    let is_selected = this
+                        .folder_selected
+                        .as_deref()
+                        .is_some_and(|path| path.eq_ignore_ascii_case(&folder.path));
+                    out.push(Self::folder_row(slot, &folder, largest, is_selected, cx));
+                }
+                out
+            },
+        );
+
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .h(px(38.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Folders"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .child(count),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(self.folder_mode_button(FolderMode::Largest, cx))
+                    .child(self.folder_mode_button(FolderMode::Empty, cx)),
+            );
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .h(px(36.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme::hairline());
+        match &selected {
+            Some(path) => {
+                let open = path.clone();
+                let reveal = path.clone();
+                actions = actions
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(theme::text_dim())
+                            .child(path.clone()),
+                    )
+                    .child(self.ghost_button("Open folder", true, cx, move |this, cx| {
+                        this.open_folder(&open, cx)
+                    }))
+                    .child(self.action_button("↗ Reveal", cx, move |this, cx| {
+                        this.reveal_folder(&reveal, cx)
+                    }))
+                    .child(self.danger_button("🗑 Delete…", true, cx, move |this, cx| {
+                        this.delete_selected_folder(cx)
+                    }))
+                    .child(self.ghost_button("Export CSV", true, cx, |this, cx| {
+                        this.export_folders(cx)
+                    }));
+            }
+            None => {
+                actions = actions.child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_faint())
+                        .child(if largest {
+                            "Pick a folder to open it, reveal it or move it to the Trash."
+                        } else {
+                            "Pick one to see where it lives. Empty folders hold no files and no subfolders."
+                        }),
+                );
+                actions = actions.child(self.ghost_button(
+                    "Export CSV",
+                    shown > 0,
+                    cx,
+                    |this, cx| this.export_folders(cx),
+                ));
+            }
+        }
+
+        let body: AnyElement = if shown == 0 {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .text_color(theme::text_dim())
+                .child(if largest {
+                    "No folder in this scan holds any space."
+                } else {
+                    "No empty folders in this scan."
+                })
+                .into_any_element()
+        } else {
+            uniform_list("folder-rows", shown, processor)
+                .track_scroll(scroll)
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+        };
+
+        let mut footer = div()
+            .h(px(24.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .border_t_1()
+            .border_color(theme::hairline())
+            .text_size(px(10.0))
+            .text_color(theme::text_faint())
+            .child(if largest {
+                "Sizes count every file below the folder, not just the folder's own files."
+            } else {
+                "Folders with no files and no subfolders. A folder holding only empty folders is not empty."
+            });
+        if stale {
+            footer = footer.child(div().flex_1()).child(
+                div()
+                    .text_color(theme::danger())
+                    .child("Deleted files are still counted until the next full scan."),
+            );
+        }
+
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(title)
+            .child(actions)
+            .child(self.folder_header(largest))
+            .child(body)
+            .child(footer)
+            .into_any_element()
+    }
+
     /// What the whole scan holds, split by the kind of file it is. A row filters
     /// the file list, so "video takes 400 GB" is one click from "which videos".
     fn types_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2951,14 +3783,64 @@ impl DiskApp {
                 .into_any_element();
         };
         let total = index.total();
-        let mut rows: Vec<(Category, u64, u64)> = index
-            .buckets
-            .iter()
-            .filter(|(_, bucket)| bucket.files > 0)
-            .map(|(category, bucket)| (category, bucket.bytes, bucket.files))
-            .collect();
-        rows.sort_by(|left, right| right.1.cmp(&left.1));
-        let max = rows.first().map(|row| row.1).unwrap_or(0).max(1);
+        let extensions = self.types_ext;
+        // One row shape for both breakdowns: the label, its colour, the two
+        // totals and the filter a click applies (none for the remainder row).
+        let mut rows: Vec<(String, Hsla, u64, u64, Option<FileFilter>)> = Vec::new();
+        if extensions {
+            for hit in &index.exts {
+                let category = Category::of_name(&format!("x.{}", hit.ext));
+                rows.push((
+                    format!(".{}", hit.ext),
+                    category_color(category),
+                    hit.bytes,
+                    hit.files,
+                    Some(FileFilter::Extension(hit.ext.clone())),
+                ));
+            }
+            // Everything the extension list does not cover: names without a
+            // dot, the rare suffixes too long or too odd to index, and — on a
+            // volume with more extensions than the list holds — the small
+            // ones past the cut. Without this row the shares would silently
+            // stop adding up.
+            let ext_bytes: u64 = index.exts.iter().map(|hit| hit.bytes).sum();
+            let ext_files: u64 = index.exts.iter().map(|hit| hit.files).sum();
+            let rest_files = total.files.saturating_sub(ext_files);
+            if rest_files > 0 {
+                let label = if index.exts.len() >= TOP_EXTS {
+                    "Everything else"
+                } else {
+                    "No extension"
+                };
+                rows.push((
+                    label.to_string(),
+                    theme::rest_color(1),
+                    total.bytes.saturating_sub(ext_bytes),
+                    rest_files,
+                    None,
+                ));
+            }
+        } else {
+            for (category, bucket) in index.buckets.iter() {
+                if bucket.files == 0 {
+                    continue;
+                }
+                rows.push((
+                    category.label().to_string(),
+                    category_color(category),
+                    bucket.bytes,
+                    bucket.files,
+                    Some(FileFilter::Category(category)),
+                ));
+            }
+        }
+        rows.sort_by(|left, right| {
+            right
+                .2
+                .cmp(&left.2)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let max = rows.first().map(|row| row.2).unwrap_or(0).max(1);
 
         let mut list = div()
             .id("types-rows")
@@ -2967,8 +3849,18 @@ impl DiskApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        for (category, bytes, files) in rows {
-            list = list.child(self.type_row(category, bytes, files, total.bytes, max, cx));
+        for (position, (label, color, bytes, files, filter)) in rows.into_iter().enumerate() {
+            list = list.child(self.type_row(
+                position,
+                label,
+                color,
+                bytes,
+                files,
+                total.bytes,
+                max,
+                filter,
+                cx,
+            ));
         }
 
         let mut footer = div()
@@ -2982,7 +3874,11 @@ impl DiskApp {
             .border_color(theme::hairline())
             .text_size(px(10.0))
             .text_color(theme::text_faint())
-            .child("By file name, so a renamed extension counts as what it says.");
+            .child(if extensions {
+                "Top extensions by space. Click one to list its files."
+            } else {
+                "By file name, so a renamed extension counts as what it says."
+            });
         if self.types_stale {
             footer = footer.child(div().flex_1()).child(
                 div()
@@ -3034,7 +3930,19 @@ impl DiskApp {
                         div()
                             .text_size(px(10.0))
                             .text_color(theme::text_faint())
-                            .child("Click a kind to list its files."),
+                            .child(if extensions {
+                                "Click an extension to list its files."
+                            } else {
+                                "Click a kind to list its files."
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(self.types_mode_button("Kinds", false, cx))
+                            .child(self.types_mode_button("Extensions", true, cx)),
                     ),
             )
             .child(list)
@@ -3042,13 +3950,53 @@ impl DiskApp {
             .into_any_element()
     }
 
+    fn set_types_mode(&mut self, extensions: bool, cx: &mut Context<Self>) {
+        if self.types_ext != extensions {
+            self.types_ext = extensions;
+            cx.notify();
+        }
+    }
+
+    fn types_mode_button(
+        &self,
+        label: &'static str,
+        extensions: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.types_ext == extensions;
+        div()
+            .id(SharedString::from(format!("types-mode-{label}")))
+            .px(px(9.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(if active {
+                theme::accent_soft()
+            } else {
+                theme::surface_alt()
+            })
+            .text_color(if active {
+                theme::text()
+            } else {
+                theme::text_dim()
+            })
+            .hover(|style| style.bg(theme::surface_alt()).text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_types_mode(extensions, cx)))
+            .child(label)
+    }
+
     fn type_row(
         &self,
-        category: Category,
+        position: usize,
+        label: String,
+        color: Hsla,
         bytes: u64,
         files: u64,
         total: u64,
         max: u64,
+        filter: Option<FileFilter>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let share = if total > 0 {
@@ -3061,9 +4009,8 @@ impl DiskApp {
         } else {
             0.0
         };
-        let color = category_color(category);
-        div()
-            .id(SharedString::from(format!("type-{}", category.slug())))
+        let mut row = div()
+            .id(SharedString::from(format!("type-{position}")))
             .h(px(44.0))
             .flex_shrink_0()
             .flex()
@@ -3071,75 +4018,81 @@ impl DiskApp {
             .gap(px(10.0))
             .px(px(12.0))
             .border_b_1()
-            .border_color(theme::hairline())
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::surface_alt()))
-            .on_click(cx.listener(move |this, _, _, cx| this.filter_files(Some(category), cx)))
-            .child(
-                div()
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .flex_shrink_0()
-                    .rounded(px(3.0))
-                    .bg(color),
-            )
-            .child(
-                div()
-                    .w(px(150.0))
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(category.label().to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(theme::track())
-                            .child(
-                                div()
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .w(relative(ratio.clamp(0.004, 1.0)))
-                                    .bg(color),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(52.0))
-                            .flex_shrink_0()
-                            .text_right()
-                            .text_size(px(10.5))
-                            .text_color(theme::text_dim())
-                            .child(theme::format_percent(share)),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(88.0))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(theme::format_bytes(bytes)),
-            )
-            .child(
-                div()
-                    .w(px(80.0))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_size(px(10.0))
-                    .text_color(theme::text_faint())
-                    .child(format!("{} files", theme::format_count(files))),
-            )
+            .border_color(theme::hairline());
+        if let Some(filter) = filter {
+            row = row
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::surface_alt()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.filter_files(Some(filter.clone()), cx)
+                }));
+        }
+        row.child(
+            div()
+                .w(px(10.0))
+                .h(px(10.0))
+                .flex_shrink_0()
+                .rounded(px(3.0))
+                .bg(color),
+        )
+        .child(
+            div()
+                .w(px(150.0))
+                .flex_shrink_0()
+                .truncate()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(theme::track())
+                        .child(
+                            div()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .w(relative(ratio.clamp(0.004, 1.0)))
+                                .bg(color),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_dim())
+                        .child(theme::format_percent(share)),
+                ),
+        )
+        .child(
+            div()
+                .w(px(88.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .child(theme::format_bytes(bytes)),
+        )
+        .child(
+            div()
+                .w(px(80.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(10.0))
+                .text_color(theme::text_faint())
+                .child(format!("{} files", theme::format_count(files))),
+        )
     }
 
     // ------------------------------------------------------------- insights
@@ -5110,6 +6063,7 @@ impl DiskApp {
                     .child(self.view_button(View::Heatmap, cx))
                     .child(self.view_button(View::Details, cx))
                     .child(self.view_button(View::Files, cx))
+                    .child(self.view_button(View::Folders, cx))
                     .child(self.view_button(View::Types, cx))
                     .child(self.view_button(View::Insights, cx)),
             );
@@ -5182,6 +6136,7 @@ impl DiskApp {
             View::Heatmap => "▩",
             View::Details => "☰",
             View::Files => "≡",
+            View::Folders => "▤",
             View::Types => "◆",
             View::Insights => "✦",
         };
@@ -5345,6 +6300,9 @@ impl DiskApp {
         }
         if self.view == View::Files {
             return self.files_area(cx).into_any_element();
+        }
+        if self.view == View::Folders {
+            return self.folders_area(cx).into_any_element();
         }
         if self.view == View::Types {
             return self.types_area(cx).into_any_element();
@@ -6124,6 +7082,12 @@ impl DiskApp {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // The Files search box takes the keyboard while it is open: a typed
+        // "1" narrows the list instead of switching views.
+        if self.search_key(event) {
+            cx.notify();
+            return;
+        }
         match event.keystroke.key.as_str() {
             "escape" => {
                 if self.update_open {
@@ -6148,14 +7112,23 @@ impl DiskApp {
             {
                 self.rescan_focus(cx)
             }
-            // 1 - 7 pick the view, like the toolbar buttons.
+            // Search the file list: the usual desktop shortcut, plus the slash
+            // key for a keyboard that has no command key.
+            "f" if event.keystroke.modifiers.control
+                || (cfg!(target_os = "macos") && event.keystroke.modifiers.platform) =>
+            {
+                self.begin_search(cx)
+            }
+            "/" => self.begin_search(cx),
+            // 1 - 8 pick the view, like the toolbar buttons.
             "1" => self.set_view(View::Rings, cx),
             "2" => self.set_view(View::Treemap, cx),
             "3" => self.set_view(View::Heatmap, cx),
             "4" => self.set_view(View::Details, cx),
             "5" => self.set_view(View::Files, cx),
-            "6" => self.set_view(View::Types, cx),
-            "7" => self.set_view(View::Insights, cx),
+            "6" => self.set_view(View::Folders, cx),
+            "7" => self.set_view(View::Types, cx),
+            "8" => self.set_view(View::Insights, cx),
             // Enter opens what is selected: a folder in the details table, or
             // the folder holding the selected file in the file list.
             "enter" => match self.view {
@@ -6167,6 +7140,11 @@ impl DiskApp {
                 View::Files => {
                     if let Some(hit) = self.selected_file() {
                         self.open_containing(&hit, cx);
+                    }
+                }
+                View::Folders => {
+                    if let Some(row) = self.selected_folder() {
+                        self.open_folder(&row.path, cx);
                     }
                 }
                 _ => {}
@@ -7274,6 +8252,13 @@ fn extension_of(name: &str) -> String {
     }
 }
 
+/// Whether a scanned path contains what is typed in the Files search box. The
+/// query is stored already lower-cased, so the fold happens once per keystroke
+/// rather than once per row on every rebuild.
+fn matches_query(path: &str, query: &str) -> bool {
+    query.is_empty() || path.to_lowercase().contains(query)
+}
+
 /// The file name inside a scanned path.
 fn file_name(path: &str) -> &str {
     match path.rfind(['\\', '/']) {
@@ -7618,6 +8603,28 @@ fn csv_cell(text: &str) -> String {
     }
 }
 
+/// Write the Folders view's rows to a CSV: the folder path plus the aggregates
+/// the ranking shows. An empty list is still exported with its header, so a
+/// clean drive leaves a file saying so instead of nothing.
+fn write_folder_csv(path: &Path, rows: &[FolderRow]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut text = String::with_capacity(rows.len() * 96 + 64);
+    text.push_str("Folder,Size,Files,Folders\n");
+    for row in rows {
+        text.push_str(&csv_cell(&row.path));
+        text.push(',');
+        text.push_str(&row.size.to_string());
+        text.push(',');
+        text.push_str(&row.files.to_string());
+        text.push(',');
+        text.push_str(&row.dirs.to_string());
+        text.push('\n');
+    }
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.flush()
+}
+
 fn report_data(
     root: &str,
     scanned_at: SystemTime,
@@ -7635,6 +8642,13 @@ fn report_data(
         .map(|(category, bucket)| (category.label().to_string(), bucket.bytes, bucket.files))
         .collect();
     kinds.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+
+    let exts: Vec<(String, u64, u64)> = index
+        .exts
+        .iter()
+        .take(12)
+        .map(|hit| (format!(".{}", hit.ext), hit.bytes, hit.files))
+        .collect();
 
     let bands: Vec<(String, u64, u64)> = age_bands(&index.ages)
         .into_iter()
@@ -7664,6 +8678,7 @@ fn report_data(
         bytes: tree.size,
         files: tree.files,
         kinds,
+        exts,
         bands,
         folders: top_folders(tree, 60),
         largest: index.files.iter().take(100).cloned().collect(),
@@ -7826,6 +8841,20 @@ fn render_report(data: &ReportData) -> String {
         ]));
     }
     html.push_str("</table>\n");
+
+    if !data.exts.is_empty() {
+        html.push_str("<h2>By file extension</h2>\n<table><tr><th>Extension</th><th class=\"num\">Size</th><th class=\"num\">Files</th><th class=\"num\">Share</th></tr>\n");
+        for (label, bytes, files) in &data.exts {
+            let share = format!("{:.1}%", *bytes as f64 * 100.0 / total as f64);
+            html.push_str(&report_row(&[
+                label.clone(),
+                theme::format_bytes(*bytes),
+                theme::format_count(*files),
+                share,
+            ]));
+        }
+        html.push_str("</table>\n");
+    }
 
     html.push_str("<h2>By last write</h2>\n<table><tr><th>Age</th><th class=\"num\">Size</th><th class=\"num\">Files</th><th class=\"num\">Share</th></tr>\n");
     for (label, bytes, files) in &data.bands {
@@ -8668,6 +9697,27 @@ impl Render for DiskApp {
             .text_size(px(13.0))
             .font_family(UI_FONT)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)))
+            // A press anywhere but the search field takes the keyboard back.
+            // The field itself stops this listener, so typing survives a click
+            // on the field's own clear button or text.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.search_editing {
+                        this.search_editing = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.search_editing {
+                        this.search_editing = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.top_bar(cx));
 
         root = root
@@ -9247,6 +10297,75 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_row_splits_its_path_for_the_table() {
+        let hit = disk_scan::DirHit {
+            path: r"C:\Users\me\Videos".to_string(),
+            size: 4_000,
+            files: 12,
+            dirs: 2,
+        };
+        let row = FolderRow::of(&hit);
+        assert_eq!(row.name, "Videos");
+        assert_eq!(row.folder, r"C:\Users\me");
+        assert_eq!(row.size, 4_000);
+        assert_eq!(row.files, 12);
+        assert_eq!(row.dirs, 2);
+    }
+
+    #[test]
+    fn the_search_matches_names_and_folders_without_case() {
+        let path = r"C:\Users\me\Videos\Holiday.Clip.MP4";
+        assert!(matches_query(path, ""));
+        assert!(matches_query(path, "clip"));
+        assert!(matches_query(path, "videos\\holiday"));
+        assert!(matches_query(path, "users"));
+        assert!(!matches_query(path, "pictures"));
+        // The query is stored folded by `search_key`, so the helper only has to
+        // fold the path.
+        assert!(matches_query("C:\\Temp\\A.TXT", "a.txt"));
+    }
+
+    #[test]
+    fn a_kind_filter_and_an_extension_filter_pick_different_files() {
+        let video = FileFilter::Category(Category::Video);
+        assert!(video.matches(r"C:\x\movie.mp4"));
+        assert!(!video.matches(r"C:\x\movie.bin"));
+        let mp4 = FileFilter::Extension("mp4".into());
+        assert!(mp4.matches(r"C:\x\movie.MP4"));
+        assert!(!mp4.matches(r"C:\x\movie.mkv"));
+        assert_eq!(mp4.label(), ".mp4");
+        assert_eq!(video.label(), "Video");
+    }
+
+    #[test]
+    fn writes_a_folder_csv_with_a_header_and_one_row_per_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "disk-scanner-folder-csv-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let path = dir.join("folders.csv");
+        let rows = vec![FolderRow {
+            path: r"C:\one\two, three".to_string(),
+            name: "two, three".to_string(),
+            folder: r"C:\one".to_string(),
+            size: 2_000_000,
+            files: 12,
+            dirs: 3,
+        }];
+        write_folder_csv(&path, &rows).expect("write the csv");
+        let text = std::fs::read_to_string(&path).expect("read the csv back");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "Folder,Size,Files,Folders");
+        assert_eq!(lines[1], r#""C:\one\two, three",2000000,12,3"#);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn writes_a_file_csv_with_a_header_and_one_row_per_file() {
         let dir = std::env::temp_dir().join(format!(
             "disk-scanner-csv-{}",
@@ -9454,6 +10573,18 @@ mod tests {
             }],
             buckets,
             ages,
+            dirs: vec![disk_scan::DirHit {
+                path: "C:\\Users".to_string(),
+                size: 10,
+                files: 1,
+                dirs: 0,
+            }],
+            empty: Vec::new(),
+            exts: vec![disk_scan::ExtHit {
+                ext: "txt".to_string(),
+                bytes: 10,
+                files: 1,
+            }],
         };
         let tree = folder(
             "C:\\<root>&",
@@ -9481,6 +10612,8 @@ mod tests {
         let html = render_report(&data);
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("By kind of file"));
+        assert!(html.contains("By file extension"));
+        assert!(html.contains(".txt"));
         assert!(html.contains("By last write"));
         assert!(html.contains("Largest files"));
         assert!(!html.contains("<evil>"), "names must be escaped in the report");
