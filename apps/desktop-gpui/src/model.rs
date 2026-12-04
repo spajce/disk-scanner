@@ -134,8 +134,14 @@ pub enum View {
     Details,
     /// The biggest files anywhere in the scan, with the folder each one sits in.
     Files,
+    /// The biggest folders anywhere in the scan, and the empty ones that hold
+    /// nothing at all: ranked lists rather than a walk of one level.
+    Folders,
     /// What the scan is made of, by kind of file, with each kind's share.
     Types,
+    /// How old the files are, what changed since the baseline scan, and how the
+    /// volume has grown.
+    Insights,
 }
 
 impl View {
@@ -146,7 +152,9 @@ impl View {
             View::Heatmap => "Heatmap",
             View::Details => "Details",
             View::Files => "Files",
+            View::Folders => "Folders",
             View::Types => "Types",
+            View::Insights => "Insights",
         }
     }
 
@@ -157,7 +165,9 @@ impl View {
             View::Heatmap => "heatmap",
             View::Details => "details",
             View::Files => "files",
+            View::Folders => "folders",
             View::Types => "types",
+            View::Insights => "insights",
         }
     }
 
@@ -173,7 +183,9 @@ impl View {
             "heatmap" | "heat" => Some(View::Heatmap),
             "details" | "list" | "table" => Some(View::Details),
             "files" | "largest" | "biggest" => Some(View::Files),
+            "folders" | "dirs" | "directories" | "ranking" => Some(View::Folders),
             "types" | "categories" | "kinds" => Some(View::Types),
+            "insights" | "ages" | "report" | "reports" => Some(View::Insights),
             _ => None,
         }
     }

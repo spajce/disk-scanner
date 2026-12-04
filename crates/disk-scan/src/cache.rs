@@ -15,14 +15,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::index::{Buckets, Category, FileHit, ScanIndex};
+use crate::index::{
+    Ages, Bucket, Buckets, Category, DirHit, ExtHit, FileHit, ScanIndex, AGE_SLOTS,
+};
 use crate::scanner::child_path;
 use crate::NodeDto;
 
 /// `DSKC` — disk cache. A file that does not start with this is not ours.
 const MAGIC: [u8; 4] = *b"DSKC";
 /// Bumped whenever the payload changes shape; a mismatch is a cache miss.
-const VERSION: u16 = 2;
+///
+/// Version 4 added the folder rankings and the extension totals after the age
+/// histogram. A version 3 file has none of those and would decode into a
+/// half-filled index, so it is simply a miss and the volume is walked again.
+const VERSION: u16 = 4;
 /// Deepest chain the encoder will write or read. `to_dto` caps the tree far
 /// below this, so only a corrupt file can reach it.
 const MAX_DEPTH: usize = 64;
@@ -32,6 +38,10 @@ const MAX_TEXT: u32 = 65_536;
 const MAX_NODES: u32 = 20_000_000;
 /// Largest number of files accepted from a file, to bound a corrupt header.
 const MAX_FILES: u32 = 200_000;
+/// Largest number of index rows accepted from a file, to bound a corrupt
+/// header. Every folder and extension list the walk can produce is far shorter
+/// than this, and a count is the only thing a damaged row can claim.
+const MAX_INDEX_ROWS: u32 = 20_000;
 
 /// What a finished scan is worth remembering, apart from the tree itself.
 pub struct ScanMeta {
@@ -54,6 +64,15 @@ impl ScanMeta {
             .duration_since(self.scanned_at)
             .unwrap_or_default()
     }
+}
+
+/// One saved measurement of a root, for the growth line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryPoint {
+    pub at: SystemTime,
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
 }
 
 /// A snapshot read back from disk.
@@ -92,6 +111,12 @@ pub fn save(dir: &Path, meta: &ScanMeta, tree: &NodeDto, index: &ScanIndex) -> i
 
     fs::create_dir_all(dir)?;
     let final_path = path_for(dir, &meta.root);
+    // The scan this one replaces becomes the baseline the next window compares
+    // against. Copy rather than rename, so a crash between the two leaves the
+    // old snapshot readable under its own name.
+    if final_path.exists() {
+        let _ = fs::copy(&final_path, previous_path_for(&final_path));
+    }
     let temp = final_path.with_extension("tmp");
     {
         let mut file = fs::File::create(&temp)?;
@@ -99,8 +124,29 @@ pub fn save(dir: &Path, meta: &ScanMeta, tree: &NodeDto, index: &ScanIndex) -> i
         file.sync_all()?;
     }
     fs::rename(&temp, &final_path)?;
+    // History is a convenience; a read-only or full directory must not fail the
+    // scan that just completed.
+    let _ = append_history(dir, meta);
     prune(dir, &final_path);
     Ok(())
+}
+
+/// Where the snapshot the previous scan wrote is kept.
+fn previous_path_for(path: &Path) -> PathBuf {
+    path.with_extension("prev")
+}
+
+/// The snapshot written by the scan before the current one, for comparisons.
+///
+/// It is returned only when it belongs to the same root and was written by a
+/// format this build understands; otherwise the window simply has no baseline.
+pub fn load_previous(dir: &Path, root: &str) -> Option<Snapshot> {
+    let bytes = fs::read(previous_path_for(&path_for(dir, root))).ok()?;
+    let snapshot = decode(&bytes)?;
+    if normalise(&snapshot.meta.root) != normalise(root) {
+        return None;
+    }
+    Some(snapshot)
 }
 
 /// Drop all but the newest [`KEEP`] snapshots, and any older than [`MAX_AGE`].
@@ -125,7 +171,7 @@ fn prune(dir: &Path, fresh: &Path) {
     for (at, path) in &kept {
         let stale = now.duration_since(*at).map(|age| age > MAX_AGE).unwrap_or(false);
         if stale {
-            let _ = fs::remove_file(path);
+            remove_snapshot(path);
         }
     }
     kept.retain(|(at, _)| now.duration_since(*at).map(|age| age <= MAX_AGE).unwrap_or(true));
@@ -137,8 +183,16 @@ fn prune(dir: &Path, fresh: &Path) {
     kept.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     let extra = kept.len() + 1 - KEEP;
     for (_, path) in kept.into_iter().take(extra) {
-        let _ = fs::remove_file(path);
+        remove_snapshot(&path);
     }
+}
+
+/// Remove a snapshot together with the baseline and the growth line that were
+/// kept beside it: once the snapshot is gone they have nothing left to describe.
+fn remove_snapshot(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(previous_path_for(path));
+    let _ = fs::remove_file(history_path_for(path));
 }
 
 /// Read the snapshot for `root`, or `None` when there is not a usable one.
@@ -153,6 +207,76 @@ pub fn load(dir: &Path, root: &str) -> Option<Snapshot> {
         return None;
     }
     Some(snapshot)
+}
+
+/// How many measurements a root's growth line keeps.
+const MAX_HISTORY: usize = 500;
+
+/// Where a root's measurement history lives.
+fn history_path_for(path: &Path) -> PathBuf {
+    path.with_extension("hist")
+}
+
+fn append_history(dir: &Path, meta: &ScanMeta) -> io::Result<()> {
+    let path = history_path_for(&path_for(dir, &meta.root));
+    let line = format!(
+        "{} {} {} {}\n",
+        millis(meta.scanned_at),
+        meta.bytes,
+        meta.files,
+        meta.dirs
+    );
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    // A save can be repeated for the same instant (a restored snapshot written
+    // again); one point per timestamp is enough for a line chart.
+    if !text.ends_with(&line) {
+        text.push_str(&line);
+    }
+
+    let mut lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    if lines.len() > MAX_HISTORY {
+        lines.drain(..lines.len() - MAX_HISTORY);
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    let temp = path.with_extension("hist.tmp");
+    {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(out.as_bytes())?;
+    }
+    fs::rename(temp, path)
+}
+
+/// The saved measurements for `root`, oldest first.
+///
+/// Unreadable lines are skipped rather than failing the whole line: a history
+/// file is only ever a convenience around the snapshots themselves.
+pub fn history(dir: &Path, root: &str) -> Vec<HistoryPoint> {
+    let Ok(text) = fs::read_to_string(history_path_for(&path_for(dir, root))) else {
+        return Vec::new();
+    };
+    let mut points: Vec<HistoryPoint> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let at = parts.next()?.parse::<u64>().ok()?;
+            let bytes = parts.next()?.parse::<u64>().ok()?;
+            let files = parts.next()?.parse::<u64>().ok()?;
+            let dirs = parts.next()?.parse::<u64>().ok()?;
+            Some(HistoryPoint {
+                at: from_millis(at),
+                bytes,
+                files,
+                dirs,
+            })
+        })
+        .collect();
+    points.sort_by_key(|point| point.at);
+    points
 }
 
 fn normalise(root: &str) -> String {
@@ -217,7 +341,8 @@ fn encode(out: &mut Vec<u8>, meta: &ScanMeta, tree: &NodeDto, index: &ScanIndex)
     encode_index(out, index);
 }
 
-/// The file index: one slot per category, then the two file lists.
+/// The file index: one slot per category, the two file lists, the age
+/// histogram, then the folder rankings and the extension totals.
 ///
 /// A list is sorted by size before it is written, so the reader can keep the
 /// order and the view has nothing to sort on load.
@@ -235,12 +360,43 @@ fn encode_index(out: &mut Vec<u8>, index: &ScanIndex) {
     for hit in &index.big {
         encode_hit(out, hit);
     }
+    put_u32(out, index.ages.base_year() as u32);
+    for slot in 0..AGE_SLOTS {
+        let bucket = index.ages.slot(slot);
+        put_u64(out, bucket.bytes);
+        put_u64(out, bucket.files);
+    }
+    encode_dirs(out, &index.dirs);
+    encode_dirs(out, &index.empty);
+    encode_exts(out, &index.exts);
 }
 
 fn encode_hit(out: &mut Vec<u8>, hit: &FileHit) {
     put_u64(out, hit.size);
     put_u64(out, hit.modified as u64);
     put_str(out, &hit.path);
+}
+
+/// One folder row: the path the views show, then the same numbers the tree
+/// would report for the folder.
+fn encode_dirs(out: &mut Vec<u8>, dirs: &[DirHit]) {
+    put_u32(out, dirs.len() as u32);
+    for hit in dirs {
+        put_str(out, &hit.path);
+        put_u64(out, hit.size);
+        put_u64(out, hit.files);
+        put_u64(out, hit.dirs);
+    }
+}
+
+/// One extension row: the lower-case label without its dot, and its totals.
+fn encode_exts(out: &mut Vec<u8>, exts: &[ExtHit]) {
+    put_u32(out, exts.len() as u32);
+    for hit in exts {
+        put_str(out, &hit.ext);
+        put_u64(out, hit.bytes);
+        put_u64(out, hit.files);
+    }
 }
 
 /// One node, pre-order, with `parent` supplied by the caller so the path can be
@@ -330,10 +486,24 @@ fn decode_index(reader: &mut Reader<'_>) -> Option<ScanIndex> {
     }
     let files = decode_hits(reader)?;
     let big = decode_hits(reader)?;
+    let base_year = reader.u32()? as i32;
+    let mut ages = Ages::new(base_year);
+    for slot in 0..AGE_SLOTS {
+        let bytes = reader.u64()?;
+        let files = reader.u64()?;
+        ages.set_slot(slot, Bucket { bytes, files });
+    }
+    let dirs = decode_dirs(reader)?;
+    let empty = decode_dirs(reader)?;
+    let exts = decode_exts(reader)?;
     Some(ScanIndex {
         files,
         big,
         buckets,
+        ages,
+        dirs,
+        empty,
+        exts,
     })
 }
 
@@ -352,6 +522,47 @@ fn decode_hits(reader: &mut Reader<'_>) -> Option<Vec<FileHit>> {
             size,
             modified,
         });
+    }
+    Some(hits)
+}
+
+/// The folder rows of one list, at most `MAX_INDEX_ROWS` of them.
+///
+/// A count over the bound means the file is damaged or written by a format this
+/// build does not know; both are a cache miss, so the count is checked before
+/// anything is reserved.
+fn decode_dirs(reader: &mut Reader<'_>) -> Option<Vec<DirHit>> {
+    let count = reader.u32()?;
+    if count > MAX_INDEX_ROWS {
+        return None;
+    }
+    let mut hits = Vec::with_capacity(count.min(4096) as usize);
+    for _ in 0..count {
+        let path = reader.string()?;
+        let size = reader.u64()?;
+        let files = reader.u64()?;
+        let dirs = reader.u64()?;
+        hits.push(DirHit {
+            path,
+            size,
+            files,
+            dirs,
+        });
+    }
+    Some(hits)
+}
+
+fn decode_exts(reader: &mut Reader<'_>) -> Option<Vec<ExtHit>> {
+    let count = reader.u32()?;
+    if count > MAX_INDEX_ROWS {
+        return None;
+    }
+    let mut hits = Vec::with_capacity(count.min(4096) as usize);
+    for _ in 0..count {
+        let ext = reader.string()?;
+        let bytes = reader.u64()?;
+        let files = reader.u64()?;
+        hits.push(ExtHit { ext, bytes, files });
     }
     Some(hits)
 }
@@ -473,6 +684,9 @@ mod tests {
         let mut buckets = Buckets::default();
         buckets.add(Category::Documents, 1024);
         buckets.add(Category::Video, 3072);
+        let mut ages = Ages::new(2023);
+        ages.add(1_700_000_000, 3072);
+        ages.add(-1, 1024);
         ScanIndex {
             files: vec![
                 FileHit {
@@ -492,6 +706,34 @@ mod tests {
                 modified: 1_700_000_000,
             }],
             buckets,
+            ages,
+            // Both folder lists and the extension totals are part of the
+            // snapshot, so the fixture carries a row for each and the
+            // round-trip assertion below covers all three.
+            dirs: vec![DirHit {
+                path: "C:\\Users".to_string(),
+                size: 3072,
+                files: 2,
+                dirs: 1,
+            }],
+            empty: vec![DirHit {
+                path: "C:\\Users\\vacant".to_string(),
+                size: 0,
+                files: 0,
+                dirs: 0,
+            }],
+            exts: vec![
+                ExtHit {
+                    ext: "mp4".to_string(),
+                    bytes: 3072,
+                    files: 1,
+                },
+                ExtHit {
+                    ext: "txt".to_string(),
+                    bytes: 1024,
+                    files: 1,
+                },
+            ],
         }
     }
 
@@ -554,6 +796,26 @@ mod tests {
             read.index.buckets.get(Category::Video),
             sample_index().buckets.get(Category::Video)
         );
+        assert_eq!(
+            read.index.ages,
+            sample_index().ages,
+            "the age histogram is part of the snapshot"
+        );
+        assert_eq!(
+            read.index.dirs,
+            sample_index().dirs,
+            "the folder ranking is part of the snapshot"
+        );
+        assert_eq!(
+            read.index.empty,
+            sample_index().empty,
+            "the empty folder list is part of the snapshot"
+        );
+        assert_eq!(
+            read.index.exts,
+            sample_index().exts,
+            "the extension totals are part of the snapshot"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -614,12 +876,23 @@ mod tests {
 
         // Right magic, wrong version: a file from an older release.
         let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&(VERSION + 1).to_le_bytes());
+        bytes.extend_from_slice(&(VERSION - 1).to_le_bytes());
         bytes.extend_from_slice(&[0u8; 64]);
         fs::write(&path, &bytes).unwrap();
         assert!(load(&dir, "C:\\").is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lying_row_count_is_a_miss_not_an_allocation() {
+        // A damaged header is the only way a count over the index bound can
+        // appear; it must be rejected before anything is reserved for it.
+        let bytes = (MAX_INDEX_ROWS + 1).to_le_bytes();
+        let mut reader = Reader { bytes: &bytes, at: 0 };
+        assert!(decode_dirs(&mut reader).is_none());
+        let mut reader = Reader { bytes: &bytes, at: 0 };
+        assert!(decode_exts(&mut reader).is_none());
     }
 
     #[test]
@@ -637,6 +910,51 @@ mod tests {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "dsk"))
             .count();
         assert_eq!(files, KEEP, "the directory is bounded, not accumulating");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_previous_scan_is_kept_for_comparison() {
+        let dir = temp_dir("previous");
+        let first = meta();
+        let mut second = meta();
+        second.scanned_at = first.scanned_at + Duration::from_secs(60);
+        second.bytes = 8192;
+        second.files = 9;
+
+        save(&dir, &first, &sample(), &sample_index()).unwrap();
+        assert!(
+            load_previous(&dir, "C:\\").is_none(),
+            "the first scan has nothing to compare against"
+        );
+
+        save(&dir, &second, &sample(), &sample_index()).unwrap();
+        let current = load(&dir, "C:\\").expect("current snapshot");
+        let previous = load_previous(&dir, "C:\\").expect("baseline snapshot");
+        assert_eq!(current.meta.bytes, 8192);
+        assert_eq!(previous.meta.bytes, 4096);
+        assert_eq!(millis(previous.meta.scanned_at), millis(first.scanned_at));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_saved_scan_leaves_a_point_on_the_growth_line() {
+        let dir = temp_dir("history");
+        let mut first = meta();
+        save(&dir, &first, &sample(), &sample_index()).unwrap();
+        first.scanned_at += Duration::from_secs(3600);
+        first.bytes = 10_000;
+        first.files = 7;
+        save(&dir, &first, &sample(), &sample_index()).unwrap();
+
+        let points = history(&dir, "C:\\");
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].bytes, 4096);
+        assert_eq!(points[1].bytes, 10_000);
+        assert_eq!(points[1].files, 7);
+        assert!(history(&dir, "D:\\").is_empty(), "another root has no line");
 
         let _ = fs::remove_dir_all(&dir);
     }

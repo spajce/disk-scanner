@@ -4,12 +4,14 @@
 //! arcs. The app also needs the files the tree throws away, so the walker feeds
 //! this index as it goes: no second pass, no extra `stat`.
 //!
-//! Two lists come out of it:
+//! Three lists come out of it:
 //!
 //! * `files` — the [`TOP_FILES`] biggest files anywhere under the root, for the
 //!   "Largest files" view;
 //! * `big` — the [`BIG_FILES`] biggest files at or above [`BIG_FLOOR`], the
-//!   candidate set for duplicate detection.
+//!   candidate set for duplicate detection;
+//! * `exts` — the [`TOP_EXTS`] biggest file extensions by bytes, for the type
+//!   breakdown, so the view can say "video" *and* "mkv".
 //!
 //! Together with a per-category byte/file count over *every* file, that is
 //! enough for a type breakdown without walking the tree again.
@@ -17,8 +19,11 @@
 //! A file only gets a `FileHit` (and therefore an allocated path) when it beats
 //! a list's floor. The floors start at zero and rise as lists fill, so a volume
 //! with millions of files still pays a path copy only for the few that can
-//! matter.
+//! matter. Extension totals go the other way: they cover every file, but the
+//! key is a packed `u64`, so a directory listing can count them without
+//! allocating a string per file.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -31,6 +36,8 @@ pub const TOP_FILES: usize = 20_000;
 pub const BIG_FILES: usize = 60_000;
 /// Files at or above this size are considered for duplicate detection.
 pub const BIG_FLOOR: u64 = 1024 * 1024;
+/// How many extension totals are kept for the type breakdown.
+pub const TOP_EXTS: usize = 600;
 
 /// File kinds the breakdown groups by. The order is the order the view lists
 /// them in before it sorts by size.
@@ -269,6 +276,251 @@ impl Buckets {
     }
 }
 
+/// The characters an extension may be built from, in key order.
+///
+/// Six bits hold 64 values; the accepted set has 40 once ASCII is case-folded
+/// (26 letters, 10 digits, `-`, `_`, `+`, `.`). That is what makes the packing
+/// lossless — every accepted extension decodes back to exactly itself.
+const EXT_ALPHABET: [u8; 40] = *b"abcdefghijklmnopqrstuvwxyz0123456789-_+.";
+
+/// Most characters a key can carry. A longer extension is rare enough that
+/// leaving it out of the breakdown beats keeping a truncated label.
+const MAX_EXT_KEY: usize = 10;
+
+/// The key of a file name's extension, or `None` when it has none worth
+/// counting.
+///
+/// A key packs the extension into a `u64`: the low four bits hold the length,
+/// the remaining sixty up to ten 6-bit characters, first character in the
+/// highest group. The walker keeps its per-directory totals in a
+/// `HashMap<u64, Bucket>`, so a directory with a million files allocates no
+/// extension strings at all; the label is decoded once per extension for the
+/// whole scan, when the key is first merged into the index.
+pub fn ext_key_str(name: &str) -> Option<u64> {
+    ext_key_bytes(name.as_bytes())
+}
+
+/// [`ext_key_str`] over the bytes of a file name, for a Unix directory entry.
+pub fn ext_key_bytes(name: &[u8]) -> Option<u64> {
+    // The extension is what follows the *last* dot of the whole name, so
+    // `archive.tar.gz` counts as a `.gz`. A dot at index zero makes a dot-file
+    // name (`.bashrc`), not an extension. Those are the same rules
+    // `Category::of_bytes` uses, so the category totals and the extension
+    // totals always describe the same files.
+    let dot = name.iter().rposition(|&byte| byte == b'.')?;
+    if dot == 0 {
+        return None;
+    }
+    pack_ext(&name[dot + 1..])
+}
+
+/// [`ext_key_str`] over the UTF-16 name the Windows listing already holds, so
+/// a file never needs its path rebuilt just to be counted by extension.
+pub fn ext_key_wide(name: &[u16]) -> Option<u64> {
+    let dot = name.iter().rposition(|&unit| unit == b'.' as u16)?;
+    if dot == 0 {
+        return None;
+    }
+    let ext = &name[dot + 1..];
+    if ext.is_empty() || ext.len() > MAX_EXT_KEY {
+        return None;
+    }
+    let mut narrow = [0u8; MAX_EXT_KEY];
+    for (slot, &unit) in narrow.iter_mut().zip(ext) {
+        // A non-ASCII extension is left out rather than folded to something
+        // else: an invented label would be worse than a missing one.
+        if unit > 0x7f {
+            return None;
+        }
+        *slot = unit as u8;
+    }
+    pack_ext(&narrow[..ext.len()])
+}
+
+/// Pack an extension that already followed a dot in its file name.
+///
+/// The window is one to sixteen characters, the same one [`Category::of_bytes`]
+/// uses, but a key can only carry ten, and an eleven-character extension is a
+/// genus of its own; anything longer is left out rather than truncated under a
+/// shared label.
+fn pack_ext(ext: &[u8]) -> Option<u64> {
+    if ext.is_empty() || ext.len() > MAX_EXT_KEY {
+        return None;
+    }
+    let mut key: u64 = 0;
+    for (index, &byte) in ext.iter().enumerate() {
+        key |= (ext_char_value(byte)? as u64) << (58 - 6 * index);
+    }
+    // The length rides in the bits the last character group leaves free, so a
+    // key says exactly how much of it is real.
+    Some(key | ext.len() as u64)
+}
+
+/// The 6-bit value of one accepted extension character, case-folded.
+fn ext_char_value(byte: u8) -> Option<u8> {
+    let byte = byte.to_ascii_lowercase();
+    Some(match byte {
+        b'a'..=b'z' => byte - b'a',
+        b'0'..=b'9' => 26 + (byte - b'0'),
+        b'-' => 36,
+        b'_' => 37,
+        b'+' => 38,
+        b'.' => 39,
+        _ => return None,
+    })
+}
+
+/// The extension a key stands for.
+///
+/// Only keys built by the packers reach this, so the length is a valid 1..=10
+/// and every 6-bit group is in range; the clamps are belt and braces so that a
+/// bad key could never panic a walk.
+fn decode_ext_key(key: u64) -> String {
+    let length = ((key & 0x0f) as usize).min(MAX_EXT_KEY);
+    let mut ext = String::with_capacity(length);
+    for index in 0..length {
+        let value = ((key >> (58 - 6 * index)) & 0x3f) as usize;
+        ext.push(EXT_ALPHABET[value.min(EXT_ALPHABET.len() - 1)] as char);
+    }
+    ext
+}
+
+/// How many recent years the age histogram keeps one slot for.
+pub const AGE_YEARS: usize = 30;
+/// Slot for files modified before the oldest kept year.
+pub const AGE_OLDER: usize = AGE_YEARS;
+/// Slot for files whose modification date the walk could not read.
+pub const AGE_UNKNOWN: usize = AGE_YEARS + 1;
+/// Number of slots in an age histogram.
+pub const AGE_SLOTS: usize = AGE_YEARS + 2;
+
+/// When the files of a scan were last written, as bytes and file counts per
+/// calendar year.
+///
+/// Slot `i` below [`AGE_YEARS`] is the year `base_year - i`; the last two
+/// slots collect everything older than the window and everything the walk
+/// could not date. Storing years rather than "days ago" keeps a snapshot
+/// truthful after it has sat on disk for a while, and the window is small
+/// enough to write into every snapshot without noticing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ages {
+    slots: [Bucket; AGE_SLOTS],
+    base_year: i32,
+}
+
+impl Default for Ages {
+    fn default() -> Self {
+        Ages::new(current_year())
+    }
+}
+
+impl Ages {
+    pub fn new(base_year: i32) -> Self {
+        Ages {
+            slots: [Bucket::default(); AGE_SLOTS],
+            base_year,
+        }
+    }
+
+    /// The calendar year whose files fill slot zero.
+    pub fn base_year(&self) -> i32 {
+        self.base_year
+    }
+
+    /// Bytes and files in one slot; out-of-range indices clamp to the last.
+    pub fn slot(&self, index: usize) -> Bucket {
+        self.slots[index.min(AGE_SLOTS - 1)]
+    }
+
+    /// The calendar year a slot stands for, when it stands for a single year.
+    pub fn slot_year(&self, index: usize) -> Option<i32> {
+        (index < AGE_YEARS).then(|| self.base_year - index as i32)
+    }
+
+    /// Count one file. `modified` is seconds since the Unix epoch, or `-1`
+    /// when the walk could not read it.
+    pub fn add(&mut self, modified: i64, size: u64) {
+        let index = self.index_for(modified);
+        let slot = &mut self.slots[index];
+        slot.bytes = slot.bytes.saturating_add(size);
+        slot.files = slot.files.saturating_add(1);
+    }
+
+    /// Merge another histogram. Two walks of the same tree share a base year;
+    /// aligning by calendar year keeps a merge correct even if one does not.
+    pub fn merge(&mut self, other: &Ages) {
+        for (index, slot) in other.slots.iter().enumerate() {
+            let target = match other.slot_year(index) {
+                Some(year) => self.index_for_year(year),
+                None => index,
+            };
+            let into = &mut self.slots[target];
+            into.bytes = into.bytes.saturating_add(slot.bytes);
+            into.files = into.files.saturating_add(slot.files);
+        }
+    }
+
+    pub fn total(&self) -> Bucket {
+        self.slots.iter().fold(Bucket::default(), |sum, slot| Bucket {
+            bytes: sum.bytes.saturating_add(slot.bytes),
+            files: sum.files.saturating_add(slot.files),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|slot| slot.files == 0)
+    }
+
+    /// Refill one slot, for the snapshot decoder.
+    pub(crate) fn set_slot(&mut self, index: usize, bucket: Bucket) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = bucket;
+        }
+    }
+
+    fn index_for(&self, modified: i64) -> usize {
+        if modified < 0 {
+            return AGE_UNKNOWN;
+        }
+        self.index_for_year(year_of(modified))
+    }
+
+    fn index_for_year(&self, year: i32) -> usize {
+        let back = self.base_year - year;
+        if back < 0 {
+            0
+        } else if back as usize >= AGE_YEARS {
+            AGE_OLDER
+        } else {
+            back as usize
+        }
+    }
+}
+
+/// Calendar year of a Unix timestamp, in UTC.
+fn year_of(seconds: i64) -> i32 {
+    // Days since the epoch to a proleptic Gregorian year, without pulling in a
+    // date crate for the one arithmetic an age bucket needs.
+    let days = seconds.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (year + (month <= 2) as i64) as i32
+}
+
+fn current_year() -> i32 {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0);
+    year_of(seconds)
+}
+
 /// One file the index kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHit {
@@ -279,6 +531,30 @@ pub struct FileHit {
     pub modified: i64,
 }
 
+/// Totals for one file extension, for the type breakdown.
+///
+/// `ext` is lower-case and carries no leading dot, which is the shape the
+/// views print, so they can render it without touching it first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtHit {
+    pub ext: String,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+/// One folder the walker ranked.
+///
+/// `files` and `dirs` are the folder's own recursive counts, the same numbers
+/// the tree shows, so a row can say "12 000 files in 340 folders" without
+/// being expanded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirHit {
+    pub path: String,
+    pub size: u64,
+    pub files: u64,
+    pub dirs: u64,
+}
+
 /// What a finished walk knows about files outside the tree.
 #[derive(Clone, Debug, Default)]
 pub struct ScanIndex {
@@ -287,6 +563,22 @@ pub struct ScanIndex {
     /// Large files first, at most [`BIG_FILES`]; duplicate candidates.
     pub big: Vec<FileHit>,
     pub buckets: Buckets,
+    /// Last-write dates of every counted file, by year.
+    pub ages: Ages,
+    /// Biggest folders anywhere under the root, scan root excluded, at most
+    /// [`TOP_DIRS`](crate::scanner::TOP_DIRS).
+    ///
+    /// A folder's size is not final until its whole subtree has been read, and
+    /// a worker cannot know when that is, so these are whole-tree facts filled
+    /// in by [`summarize`](crate::scanner::summarize) after the walk rather
+    /// than accumulated by the workers. Empty until then.
+    pub dirs: Vec<DirHit>,
+    /// Readable folders with nothing in them at all, by path, at most
+    /// [`EMPTY_DIRS`](crate::scanner::EMPTY_DIRS).
+    pub empty: Vec<DirHit>,
+    /// Extension totals over every counted file, biggest first, at most
+    /// [`TOP_EXTS`].
+    pub exts: Vec<ExtHit>,
 }
 
 impl ScanIndex {
@@ -294,6 +586,17 @@ impl ScanIndex {
     pub fn total(&self) -> Bucket {
         self.buckets.total()
     }
+}
+
+/// Running totals for one extension while the walk is in progress.
+///
+/// The label is decoded from its packed key only when the extension is first
+/// seen anywhere in the walk: a directory listing carries nothing but keys and
+/// numbers, so a volume with a million `.jpg` files allocates one `"jpg"`.
+struct ExtTotals {
+    ext: String,
+    bytes: u64,
+    files: u64,
 }
 
 /// Collects [`ScanIndex`] while the walker runs.
@@ -305,6 +608,14 @@ pub struct FileIndex {
     big_floor: AtomicU64,
     big_cap: usize,
     buckets: Mutex<Buckets>,
+    ages: Mutex<Ages>,
+    /// Extension totals keyed by [`ext_key_bytes`]. A shared map rather than a
+    /// per-directory one, so the label is allocated once per extension for the
+    /// whole volume instead of once per directory.
+    exts: Mutex<HashMap<u64, ExtTotals>>,
+    /// The calendar year the age histogram's slot zero stands for. Fixed when
+    /// the walk starts, so every worker files its dates against the same year.
+    ages_base: i32,
 }
 
 impl Default for FileIndex {
@@ -319,6 +630,7 @@ impl FileIndex {
     }
 
     fn with_caps(top_cap: usize, big_cap: usize) -> Self {
+        let ages_base = current_year();
         FileIndex {
             top: Mutex::new(Vec::new()),
             top_floor: AtomicU64::new(0),
@@ -328,6 +640,22 @@ impl FileIndex {
             big_floor: AtomicU64::new(BIG_FLOOR - 1),
             big_cap,
             buckets: Mutex::new(Buckets::default()),
+            ages: Mutex::new(Ages::new(ages_base)),
+            exts: Mutex::new(HashMap::new()),
+            ages_base,
+        }
+    }
+
+    /// The calendar year whose files fill age slot zero for this walk.
+    pub fn ages_base(&self) -> i32 {
+        self.ages_base
+    }
+
+    /// Merge one directory's age histogram.
+    pub fn add_ages(&self, ages: &Ages) {
+        match self.ages.lock() {
+            Ok(mut guard) => guard.merge(ages),
+            Err(poisoned) => poisoned.into_inner().merge(ages),
         }
     }
 
@@ -392,6 +720,32 @@ impl FileIndex {
         }
     }
 
+    /// Merge one directory's per-extension totals.
+    ///
+    /// The per-directory map holds packed keys and numbers only, so the label
+    /// string is built here — and `or_insert_with` means only when this
+    /// extension has not been seen anywhere else in the walk yet.
+    pub fn add_exts(&self, exts: &HashMap<u64, Bucket>) {
+        if exts.is_empty() {
+            return;
+        }
+        let mut guard = match self.exts.lock() {
+            Ok(guard) => guard,
+            // A poisoned lock means a worker panicked; the totals gathered so
+            // far are still usable, so keep counting rather than dropping them.
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (&key, bucket) in exts {
+            let totals = guard.entry(key).or_insert_with(|| ExtTotals {
+                ext: decode_ext_key(key),
+                bytes: 0,
+                files: 0,
+            });
+            totals.bytes = totals.bytes.saturating_add(bucket.bytes);
+            totals.files = totals.files.saturating_add(bucket.files);
+        }
+    }
+
     /// The finished index, biggest files first.
     pub fn finish(self) -> ScanIndex {
         let mut files = self
@@ -422,11 +776,42 @@ impl FileIndex {
             .buckets
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ages = self
+            .ages
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut exts: Vec<ExtHit> = self
+            .exts
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .into_iter()
+            .map(|(_, totals)| ExtHit {
+                ext: totals.ext,
+                bytes: totals.bytes,
+                files: totals.files,
+            })
+            .collect();
+        // The label breaks a byte tie rather than the hash-map order, so two
+        // scans of the same volume list the same extensions in the same order.
+        exts.sort_unstable_by(|left, right| {
+            right
+                .bytes
+                .cmp(&left.bytes)
+                .then_with(|| left.ext.cmp(&right.ext))
+        });
+        exts.truncate(TOP_EXTS.max(1));
 
         ScanIndex {
             files,
             big,
             buckets,
+            ages,
+            // The folder lists are whole-tree facts the walk cannot accumulate;
+            // `scanner::summarize` fills them in once the tree is finished.
+            dirs: Vec::new(),
+            empty: Vec::new(),
+            exts,
         }
     }
 }
@@ -522,6 +907,51 @@ mod tests {
     }
 
     #[test]
+    fn age_slots_count_calendar_years() {
+        let mut ages = Ages::new(2026);
+        ages.add(1_767_225_600, 30); // 2026-01-15
+        ages.add(1_798_675_200, 40); // 2026-12-31, still slot zero
+        ages.add(1_748_736_000, 50); // 2025-06-01
+        ages.add(1_709_164_800, 60); // 2024-02-29
+        ages.add(833_587_200, 70); // 1996-06-01, before the window
+        ages.add(0, 80); // 1970, before the window
+        ages.add(-1, 90); // the walk could not date it
+
+        assert_eq!(ages.slot(0), Bucket { bytes: 70, files: 2 });
+        assert_eq!(ages.slot(1), Bucket { bytes: 50, files: 1 });
+        assert_eq!(ages.slot(2), Bucket { bytes: 60, files: 1 });
+        assert_eq!(ages.slot(AGE_OLDER), Bucket { bytes: 150, files: 2 });
+        assert_eq!(ages.slot(AGE_UNKNOWN), Bucket { bytes: 90, files: 1 });
+        assert_eq!(ages.slot_year(0), Some(2026));
+        assert_eq!(ages.slot_year(AGE_YEARS - 1), Some(1997));
+        assert_eq!(ages.slot_year(AGE_OLDER), None);
+        assert_eq!(ages.total(), Bucket { bytes: 420, files: 7 });
+    }
+
+    #[test]
+    fn age_histograms_merge_by_calendar_year() {
+        let mut early = Ages::new(2026);
+        early.add(1_748_736_000, 100); // 2025
+        let mut late = Ages::new(2027);
+        late.add(1_748_736_000, 50); // 2025, slot two there
+        late.add(1_767_225_600, 25); // 2026
+
+        late.merge(&early);
+        assert_eq!(late.slot(2), Bucket { bytes: 150, files: 2 });
+        assert_eq!(late.slot(1), Bucket { bytes: 25, files: 1 });
+    }
+
+    #[test]
+    fn the_walk_s_ages_ride_along_with_the_index() {
+        let index = FileIndex::with_caps(4, 4);
+        let mut ages = Ages::new(2026);
+        ages.add(1_748_736_000, 10);
+        index.add_ages(&ages);
+        let scan = index.finish();
+        assert_eq!(scan.ages.slot(1), Bucket { bytes: 10, files: 1 });
+    }
+
+    #[test]
     fn buckets_only_count_offered_directories() {
         let index = FileIndex::new();
         let mut buckets = Buckets::default();
@@ -529,5 +959,106 @@ mod tests {
         index.add_buckets(&buckets);
         index.add_buckets(&Buckets::default());
         assert_eq!(index.finish().total(), Bucket { bytes: 10, files: 1 });
+    }
+
+    #[test]
+    fn extension_keys_round_trip_and_fold_case() {
+        let key = ext_key_str("photo.JPEG").expect("a plain extension");
+        // Two names with the same extension in different cases share a key,
+        // which is what makes the totals add up per extension rather than per
+        // spelling.
+        assert_eq!(Some(key), ext_key_str("holiday.jpeg"));
+        assert_eq!(decode_ext_key(key), "jpeg");
+        // Only the last dot matters: a doubled extension is the outer one.
+        let gz = ext_key_str("archive.tar.gz").expect("a dotted name");
+        assert_eq!(decode_ext_key(gz), "gz");
+        // The punctuation in the accepted set survives the packing.
+        let odd = ext_key_str("file.foo-bar_b+").expect("accepted characters");
+        assert_eq!(decode_ext_key(odd), "foo-bar_b+");
+        // Distinct keys stay distinct; otherwise two extensions would share a
+        // label and the totals would quietly merge.
+        assert_ne!(ext_key_str("file.ab"), ext_key_str("file.ba"));
+    }
+
+    #[test]
+    fn extension_keys_reject_names_without_a_usable_extension() {
+        for name in [
+            // A dot-file's leading dot is a name, not an extension.
+            ".bashrc",
+            // No dot at all.
+            "notes",
+            // Over ten characters, and over sixteen: not worth a lossy label.
+            "archive.unknown-extension-name",
+            "file.abcdefghijk",
+            // A trailing dot has nothing after it.
+            "file.",
+            // Characters outside letters, digits, `-`, `_`, `+`, `.`.
+            "file.a b",
+            "file.caf\u{e9}",
+        ] {
+            assert_eq!(ext_key_str(name), None, "{name}");
+        }
+        // Ten characters still fit, so the limit is exclusivity, not a stray
+        // off-by-one that would drop common names.
+        assert!(ext_key_str("file.abcdefghij").is_some());
+    }
+
+    #[test]
+    fn every_accepted_extension_character_round_trips() {
+        // The packing is only exact if every character has its own 6-bit
+        // value; a missed mapping would silently merge two extensions into one
+        // set of totals.
+        for &byte in &EXT_ALPHABET {
+            let text = (byte as char).to_string();
+            let key = pack_ext(&[byte]).expect("every accepted character is keyable");
+            assert_eq!(decode_ext_key(key), text);
+        }
+        // Ten characters fill the key exactly; eleven would have nowhere to go.
+        let longest = "abcdefghij";
+        assert_eq!(
+            decode_ext_key(pack_ext(longest.as_bytes()).expect("ten fit")),
+            longest
+        );
+        // Two different strings must never land on one key.
+        assert_ne!(pack_ext(b"ab"), pack_ext(b"ba"));
+        assert_ne!(pack_ext(b"a"), pack_ext(b"aa"));
+    }
+
+    #[test]
+    fn wide_and_narrow_names_share_a_key() {
+        let wide: Vec<u16> = "photo.JPEG".encode_utf16().collect();
+        assert_eq!(ext_key_wide(&wide), ext_key_bytes(b"photo.JPEG"));
+        // A UTF-16 name with a character outside ASCII has no key at all.
+        let wide: Vec<u16> = "photo.JPG\u{00e9}".encode_utf16().collect();
+        assert_eq!(ext_key_wide(&wide), None);
+    }
+
+    #[test]
+    fn extension_totals_merge_across_directories() {
+        let index = FileIndex::new();
+        let mut first = HashMap::new();
+        first.insert(ext_key_str("photo.JPG").unwrap(), Bucket { bytes: 100, files: 1 });
+        first.insert(ext_key_str("notes.txt").unwrap(), Bucket { bytes: 10, files: 1 });
+        first.insert(ext_key_str("empty.dat").unwrap(), Bucket { bytes: 0, files: 1 });
+        let mut second = HashMap::new();
+        second.insert(ext_key_str("other.jpg").unwrap(), Bucket { bytes: 50, files: 2 });
+        second.insert(ext_key_str("another.aaa").unwrap(), Bucket::default());
+        index.add_exts(&first);
+        index.add_exts(&second);
+        index.add_exts(&HashMap::new());
+
+        let scan = index.finish();
+        assert_eq!(
+            scan.exts,
+            vec![
+                ExtHit { ext: "jpg".into(), bytes: 150, files: 3 },
+                ExtHit { ext: "txt".into(), bytes: 10, files: 1 },
+                // A byte tie is broken by the label, so the order is stable
+                // across runs (a hash map has none of its own).
+                ExtHit { ext: "aaa".into(), bytes: 0, files: 0 },
+                ExtHit { ext: "dat".into(), bytes: 0, files: 1 },
+            ],
+            "totals add up, labels are lower-case and have no dot"
+        );
     }
 }

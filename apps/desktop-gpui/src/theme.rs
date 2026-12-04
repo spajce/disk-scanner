@@ -64,6 +64,7 @@ pub struct Palette {
     pub accent: Rgba,
     pub accent_soft: Rgba,
     pub danger: Rgba,
+    pub success: Rgba,
     pub track: Rgba,
     pub scrim: Rgba,
     pub light: bool,
@@ -82,6 +83,7 @@ impl Palette {
             accent: Rgba { r: 0.4157, g: 0.6588, b: 1.0, a: 1.0 },
             accent_soft: Rgba { r: 0.1137, g: 0.1725, b: 0.2706, a: 1.0 },
             danger: Rgba { r: 1.0, g: 0.4196, b: 0.4196, a: 1.0 },
+            success: Rgba { r: 0.2902, g: 0.8706, b: 0.5020, a: 1.0 },
             track: Rgba { r: 0.1098, g: 0.1373, b: 0.1882, a: 1.0 },
             scrim: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.55 },
             light: false,
@@ -100,6 +102,7 @@ impl Palette {
             accent: Rgba { r: 0.1843, g: 0.4353, b: 0.9294, a: 1.0 },
             accent_soft: Rgba { r: 0.8588, g: 0.9059, b: 1.0, a: 1.0 },
             danger: Rgba { r: 0.8510, g: 0.1686, b: 0.2706, a: 1.0 },
+            success: Rgba { r: 0.0863, g: 0.5176, b: 0.2510, a: 1.0 },
             track: Rgba { r: 0.8863, g: 0.9059, b: 0.9451, a: 1.0 },
             scrim: Rgba { r: 0.0706, g: 0.0941, b: 0.1255, a: 0.35 },
             light: true,
@@ -163,6 +166,10 @@ pub fn accent_soft() -> Rgba {
 }
 pub fn danger() -> Rgba {
     palette().danger
+}
+/// Freeing space or removing an item: the answer the red growth colour asks for.
+pub fn success() -> Rgba {
+    palette().success
 }
 pub fn track() -> Rgba {
     palette().track
