@@ -3,10 +3,11 @@
 [![Latest release](https://img.shields.io/github/v/release/spajce/disk-scanner)](https://github.com/spajce/disk-scanner/releases/latest)
 
 A native desktop app that shows where the space on a drive went. It reads a volume or a
-folder in one pass and draws the result seven ways: a zoomable sunburst, a treemap, a heatmap,
-a sortable details table, a list of the biggest files on the whole volume, a breakdown by
-kind of file, and a report of what is old, what changed since the last scan and how the
-volume has grown. It runs on Windows, macOS and Linux.
+folder in one pass and draws the result eight ways: a zoomable sunburst, a treemap, a heatmap,
+a sortable details table, a list of the biggest files on the whole volume, a ranking of the
+biggest folders (with a list of the empty ones beside it), a breakdown by kind of file or by
+extension, and a report of what is old, what changed since the last scan and how the volume
+has grown. It runs on Windows, macOS and Linux.
 
 ![Disk Scanner](docs/screenshot.png)
 
@@ -33,7 +34,7 @@ Building from source — including Intel Macs — is described [below](#building
 
 - **One pass, cancellable.** A volume or a folder, stoppable at any time; *Stop* parks the
   walk with its counters and *Continue* resumes it.
-- **Seven views of the same tree** (`1` – `7`, or the buttons in the top bar):
+- **Eight views of the same tree** (`1` – `8`, or the buttons in the top bar):
   - **Rings** — a zoomable sunburst, one ring per folder level. Click a slice to open a
     folder; hover to trace its ancestry.
   - **Treemap** — nested rectangles sized by the space used, so the big items read at a
@@ -46,12 +47,20 @@ Building from source — including Intel Macs — is described [below](#building
     headers drags to set that column's width, and a right click hands the folder or file to
     the shell's own menu.
   - **Files** — the biggest files anywhere in the scan, whatever folder they sit in, with
-    their folder, size, date modified and kind. Sort on any column, filter to one kind, then
-    open the containing folder, reveal the file, move it to the Recycle Bin, or export the
-    list as CSV. The rows are virtualised, so the whole list scrolls smoothly.
+    their folder, size, date modified and kind. Sort on any column, filter to one kind or
+    extension, type in the search box to narrow the list by name or folder, then open the
+    containing folder, reveal the file, move it to the Recycle Bin, or export the list as
+    CSV. The rows are virtualised, so the whole list scrolls smoothly.
+  - **Folders** — the folders holding the most space anywhere in the scan, biggest first,
+    with the files and subfolders below each one; the second list shows every empty folder,
+    which is what to look at when a folder should have been removed long ago. Both lists
+    open a folder in the details table, reveal it in the file manager, delete it, and export
+    as CSV.
   - **Types** — the scan's total size split by kind of file (documents, images, video, audio,
     archives, installers, code, disk images, backups, fonts), largest first, each with its
-    share of the volume and file count. One click lists that kind in the Files view.
+    share of the volume and file count. One switch lists the same totals by file extension
+    instead, including the files with no extension at all; click a kind or an extension to
+    list just those files.
   - **Insights** — how old the files are, what changed since the scan before this one, and
     how the volume has grown. The age chart groups the scan by last-write year, so a drive
     full of untouched archives reads differently from one holding this week's downloads.
@@ -85,9 +94,10 @@ Building from source — including Intel Macs — is described [below](#building
   When it is newer, the version in the status bar picks up the accent and a click offers to
   download it; *Restart and install* closes the window, lets a small script swap the binary and
   starts the new build again.
-- **Keyboard** — `Backspace` / `↑` / `←` go up, `1` – `7` switch views, `Enter` opens the
+- **Keyboard** — `Backspace` / `↑` / `←` go up, `1` – `8` switch views, `Enter` opens the
   selected folder (in Files, its containing folder), `F5` or `Ctrl+R` (`Cmd+R` on macOS)
-  rescans, `Esc` dismisses or pauses.
+  rescans, `/` or `Ctrl+F` (`Cmd+F`) starts searching the file list, and `Esc` dismisses,
+  pauses or clears the search.
 
 Everything is drawn by the app itself; there is no webview in the window.
 
@@ -104,12 +114,13 @@ measured by their allocated size, hard links are counted once, and symlinks and 
 points are skipped so nothing is counted twice.
 
 The same pass keeps a small index beside the tree: the largest files on the whole volume, the
-total size and count of each kind of file, and the bytes written per calendar year. It is
-capped on purpose — twenty thousand paths, not millions — so it fits in the snapshot, and the
-Files, Types and Insights views are ready as soon as the walk finishes, or on the first frame
-after a restart. The duplicate search is the one thing that reads files again: only the
-indexed files of a megabyte and up, and only their first block before the few survivors are
-hashed whole.
+total size and count of each kind of file and of each extension, the bytes written per
+calendar year, the biggest folders, and the folders that hold nothing at all. It is capped on
+purpose — tens of thousands of rows, not millions — so it fits in the snapshot, and the
+Files, Folders, Types and Insights views are ready as soon as the walk finishes, or on the
+first frame after a restart. The duplicate search is the one thing that reads files again:
+only the indexed files of a megabyte and up, and only their first block before the few
+survivors are hashed whole.
 
 Before a finished walk replaces the snapshot, the one it replaces is kept as the baseline, so
 the next window can compare the two trees: the details table shows each row's change, and the
@@ -125,7 +136,8 @@ apps/desktop-gpui/src/theme.rs   palettes and number formatting
 apps/desktop-gpui/src/sys.rs     shell integration, theme probe, file dates
 apps/desktop-gpui/src/update.rs  release lookup, download, installer hand-off
 crates/disk-scan/src/scanner.rs  parallel walk and tree compaction
-crates/disk-scan/src/index.rs    largest files, per-kind totals and the age histogram
+crates/disk-scan/src/index.rs    largest files, per-kind and per-extension totals, the age
+                                 histogram, and the folder rankings
 crates/disk-scan/src/cache.rs    snapshot format for the tree and the index
 crates/disk-scan/src/drives.rs   volume enumeration
 scripts/rust-env.ps1             builds through a complete C++ toolchain
