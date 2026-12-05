@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::index::{
-    Ages, Bucket, Buckets, Category, DirHit, ExtHit, FileHit, ScanIndex, AGE_SLOTS,
+    Ages, Bucket, Buckets, Category, DirHit, ExtHit, FileHit, ScanIndex, SizeHist, AGE_SLOTS,
+    SIZE_SLOTS,
 };
 use crate::scanner::child_path;
 use crate::NodeDto;
@@ -25,10 +26,10 @@ use crate::NodeDto;
 const MAGIC: [u8; 4] = *b"DSKC";
 /// Bumped whenever the payload changes shape; a mismatch is a cache miss.
 ///
-/// Version 4 added the folder rankings and the extension totals after the age
-/// histogram. A version 3 file has none of those and would decode into a
-/// half-filled index, so it is simply a miss and the volume is walked again.
-const VERSION: u16 = 4;
+/// Version 5 added the file-size distribution after the age histogram. An
+/// older file has no such rows and would decode into a half-filled index, so
+/// it is simply a miss and the volume is walked again.
+const VERSION: u16 = 5;
 /// Deepest chain the encoder will write or read. `to_dto` caps the tree far
 /// below this, so only a corrupt file can reach it.
 const MAX_DEPTH: usize = 64;
@@ -366,6 +367,11 @@ fn encode_index(out: &mut Vec<u8>, index: &ScanIndex) {
         put_u64(out, bucket.bytes);
         put_u64(out, bucket.files);
     }
+    for slot in 0..SIZE_SLOTS {
+        let bucket = index.sizes.slot(slot);
+        put_u64(out, bucket.bytes);
+        put_u64(out, bucket.files);
+    }
     encode_dirs(out, &index.dirs);
     encode_dirs(out, &index.empty);
     encode_exts(out, &index.exts);
@@ -493,6 +499,12 @@ fn decode_index(reader: &mut Reader<'_>) -> Option<ScanIndex> {
         let files = reader.u64()?;
         ages.set_slot(slot, Bucket { bytes, files });
     }
+    let mut sizes = SizeHist::default();
+    for slot in 0..SIZE_SLOTS {
+        let bytes = reader.u64()?;
+        let files = reader.u64()?;
+        sizes.set_slot(slot, Bucket { bytes, files });
+    }
     let dirs = decode_dirs(reader)?;
     let empty = decode_dirs(reader)?;
     let exts = decode_exts(reader)?;
@@ -504,6 +516,7 @@ fn decode_index(reader: &mut Reader<'_>) -> Option<ScanIndex> {
         dirs,
         empty,
         exts,
+        sizes,
     })
 }
 
@@ -687,6 +700,9 @@ mod tests {
         let mut ages = Ages::new(2023);
         ages.add(1_700_000_000, 3072);
         ages.add(-1, 1024);
+        let mut sizes = SizeHist::default();
+        sizes.add(3072);
+        sizes.add(1024);
         ScanIndex {
             files: vec![
                 FileHit {
@@ -734,6 +750,7 @@ mod tests {
                     files: 1,
                 },
             ],
+            sizes,
         }
     }
 
@@ -815,6 +832,11 @@ mod tests {
             read.index.exts,
             sample_index().exts,
             "the extension totals are part of the snapshot"
+        );
+        assert_eq!(
+            read.index.sizes,
+            sample_index().sizes,
+            "the size distribution is part of the snapshot"
         );
 
         let _ = fs::remove_dir_all(&dir);
