@@ -2239,7 +2239,7 @@ impl DiskApp {
     }
 
     /// Thickness of the Insights page scrollbar.
-    const INSIGHTS_BAR: f32 = 5.0;
+    const INSIGHTS_BAR: f32 = 9.0;
 
     fn insights_bar(&self) -> Option<(f32, f32)> {
         let hidden = f32::from(self.insights_scroll.max_offset().height);
@@ -2295,6 +2295,23 @@ impl DiskApp {
         if self.insights_drag.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Move the Insights page by `delta` pixels; positive scrolls down. The
+    /// offset is clamped, so a caller can pass a large number to mean "to the
+    /// end".
+    fn scroll_insights_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let hidden = f32::from(self.insights_scroll.max_offset().height);
+        if hidden <= 0.0 || delta == 0.0 {
+            return;
+        }
+        let current = f32::from(self.insights_scroll.offset().y);
+        let next = (current - delta).clamp(-hidden, 0.0);
+        if next != current {
+            let offset = self.insights_scroll.offset();
+            self.insights_scroll.set_offset(point(offset.x, px(next)));
+        }
+        cx.notify();
     }
 
     // -------------------------------------------------------- files and types
@@ -4558,6 +4575,9 @@ impl DiskApp {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            // The bar is drawn over this container, so the cards stop short of
+            // it instead of sliding underneath.
+            .pr(px(Self::INSIGHTS_BAR + 6.0))
             .track_scroll(&self.insights_scroll)
             .overflow_y_scroll();
 
@@ -4656,6 +4676,8 @@ impl DiskApp {
 
         let mut page_wrap = div()
             .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -4684,8 +4706,8 @@ impl DiskApp {
                             .w_full()
                             .h(px(thumb))
                             .rounded_full()
-                            .bg(theme::text_faint())
-                            .hover(|style| style.bg(theme::text_dim()))
+                            .bg(theme::text_dim())
+                            .hover(|style| style.bg(theme::text()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -4694,6 +4716,11 @@ impl DiskApp {
                             ),
                     ),
             );
+        } else if f32::from(self.insights_scroll.bounds().size.height) <= 1.0 {
+            // The bar needs the page's height, which only exists after the
+            // first paint. Ask for one more frame so the bar is there on a
+            // window that has otherwise gone idle.
+            cx.notify();
         }
 
         div()
@@ -4988,8 +5015,10 @@ impl DiskApp {
             )
             .child(
                 div()
-                    .w(px(58.0))
+                    .w(px(84.0))
                     .flex_shrink_0()
+                    .truncate()
+                    .whitespace_nowrap()
                     .text_right()
                     .text_size(px(9.5))
                     .text_color(theme::text_faint())
@@ -7593,6 +7622,34 @@ impl DiskApp {
         if self.search_key(event) {
             cx.notify();
             return;
+        }
+        // The Insights page is taller than the window, so the page keys scroll
+        // it while that view is open. They have no other job here.
+        if self.view == View::Insights {
+            let page = f32::from(self.insights_scroll.bounds().size.height).max(160.0);
+            match event.keystroke.key.as_str() {
+                "pagedown" => {
+                    self.scroll_insights_by(page * 0.9, cx);
+                    return;
+                }
+                "pageup" => {
+                    self.scroll_insights_by(-page * 0.9, cx);
+                    return;
+                }
+                "home" => {
+                    self.scroll_insights_by(f32::MAX / 4.0, cx);
+                    return;
+                }
+                "end" => {
+                    self.scroll_insights_by(-(f32::MAX / 4.0), cx);
+                    return;
+                }
+                "arrowdown" | "arrowright" => {
+                    self.scroll_insights_by(48.0, cx);
+                    return;
+                }
+                _ => {}
+            }
         }
         match event.keystroke.key.as_str() {
             "escape" => {
