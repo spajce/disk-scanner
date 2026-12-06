@@ -37,7 +37,7 @@ Building from source — including Intel Macs — is described [below](#building
 - **Leave folders out.** An exclude list of folder names, wildcards or paths is checked
   before the walker enters a directory, so build caches, version-control folders and backup
   volumes never reach the tree, the totals or the file index.
-- **Eight views of the same tree** (`1` – `8`, or the buttons in the top bar):
+- **Nine views of the same tree** (`1` – `9`, or the buttons in the top bar):
   - **Rings** — a zoomable sunburst, one ring per folder level. Click a slice to open a
     folder; hover to trace its ancestry.
   - **Treemap** — nested rectangles sized by the space used, so the big items read at a
@@ -74,6 +74,12 @@ Building from source — including Intel Macs — is described [below](#building
     actions as the Files view), the biggest added, removed, grown and shrunk folders are one
     click from the details table, and a growth line plots every saved scan. *Export report*
     writes the whole thing to a self-contained HTML file.
+  - **Stats** — the scan activity of this volume: a year calendar of the days it was walked,
+    the hours and weekdays the scans ran, the current and longest streak, and the busiest
+    day. Beside that, the page breaks the current scan into the kinds of file it holds, its
+    biggest folders and extensions, and each volume's free space. The time-of-day chart can
+    plot scans, bytes or files; click a calendar day to read its counts in the status bar.
+    *Refresh* re-reads the volume's saved scan history.
 - **Duplicate finder** — from the Files view, compare the files of 1 MB and up by their
   contents: sizes first, then the start of each file, then the whole file for the survivors
   only. Identical copies are grouped with the space they waste, and the same toolbar reveals
@@ -100,7 +106,7 @@ Building from source — including Intel Macs — is described [below](#building
   When it is newer, the version in the status bar picks up the accent and a click offers to
   download it; *Restart and install* closes the window, lets a small script swap the binary and
   starts the new build again.
-- **Keyboard** — `Backspace` / `↑` / `←` go up, `1` – `8` switch views, `Enter` opens the
+- **Keyboard** — `Backspace` / `↑` / `←` go up, `1` – `9` switch views, `Enter` opens the
   selected folder (in Files, its containing folder), `F5` or `Ctrl+R` (`Cmd+R` on macOS)
   rescans, `/` or `Ctrl+F` (`Cmd+F`) starts searching the file list, and `Esc` dismisses,
   pauses or clears the search.
@@ -126,21 +132,23 @@ total size and count of each kind of file and of each extension, the bytes writt
 calendar year, the distribution of files across size classes, the biggest folders, and the
 folders that hold nothing at all. It is capped on
 purpose — tens of thousands of rows, not millions — so it fits in the snapshot, and the
-Files, Folders, Types and Insights views are ready as soon as the walk finishes, or on the
-first frame after a restart. The duplicate search is the one thing that reads files again:
+Files, Folders, Types, Insights and Stats views are ready as soon as the walk finishes, or on
+the first frame after a restart. The duplicate search is the one thing that reads files again:
 only the indexed files of a megabyte and up, and only their first block before the few
 survivors are hashed whole.
 
 Before a finished walk replaces the snapshot, the one it replaces is kept as the baseline, so
 the next window can compare the two trees: the details table shows each row's change, and the
 Insights view ranks what appeared, disappeared, grew or shrank. Each finished walk also
-appends a line to the volume's small growth file; the Insights line chart is drawn from it.
+appends a line to the volume's small growth file; the Insights line chart and the Stats
+calendar and hour histogram are drawn from it.
 
 ## Layout
 
 ```
 apps/desktop-gpui/src/app.rs     window, views, details and files tables, panel, scan plumbing
 apps/desktop-gpui/src/model.rs   tree model, chart geometry, hit testing
+apps/desktop-gpui/src/stats.rs   scan-activity statistics for the Stats view
 apps/desktop-gpui/src/theme.rs   palettes and number formatting
 apps/desktop-gpui/src/sys.rs     shell integration, theme probe, file dates
 apps/desktop-gpui/src/update.rs  release lookup, download, installer hand-off

@@ -28,6 +28,7 @@ use crate::model::{
     build_chart, heatmap, hit, log_rank, short_name, treemap, ChartModel, Geom, Kind, Metric, Node,
     Tile, View, MAX_RINGS, TREEMAP_HEADER,
 };
+use crate::stats;
 use crate::theme;
 use crate::update;
 
@@ -877,6 +878,12 @@ pub struct DiskApp {
     insights_scroll: ScrollHandle,
     /// Insights: the scrollbar being dragged, if any.
     insights_drag: Option<NavDrag>,
+    /// Stats: where the page is scrolled to, shared with its scrollbar.
+    stats_scroll: ScrollHandle,
+    /// Stats: the scrollbar being dragged, if any.
+    stats_drag: Option<NavDrag>,
+    /// Stats: which unit the time-of-day chart plots.
+    stats_metric: stats::Metric,
     /// The duplicate search, once it has run.
     dupes: Option<Arc<DuplicateScan>>,
     /// The Files view shows the duplicate list instead of the biggest files.
@@ -1018,6 +1025,9 @@ impl DiskApp {
             changes: None,
             insights_scroll: ScrollHandle::new(),
             insights_drag: None,
+            stats_scroll: ScrollHandle::new(),
+            stats_drag: None,
+            stats_metric: stats::Metric::Scans,
             dupes: None,
             dupes_visible: false,
             dupes_running: false,
@@ -2310,6 +2320,77 @@ impl DiskApp {
         if next != current {
             let offset = self.insights_scroll.offset();
             self.insights_scroll.set_offset(point(offset.x, px(next)));
+        }
+        cx.notify();
+    }
+
+    fn stats_bar(&self) -> Option<(f32, f32)> {
+        let hidden = f32::from(self.stats_scroll.max_offset().height);
+        let viewport = f32::from(self.stats_scroll.bounds().size.height);
+        if viewport <= 1.0 || hidden <= 0.5 {
+            return None;
+        }
+        let track = (viewport - Self::INSIGHTS_BAR * 2.0).max(1.0);
+        let thumb = (track * viewport / (viewport + hidden)).clamp(track.min(24.0), track);
+        Some((thumb, track))
+    }
+
+    fn stats_progress(&self) -> f32 {
+        let hidden = f32::from(self.stats_scroll.max_offset().height);
+        if hidden <= 0.0 {
+            return 0.0;
+        }
+        (-f32::from(self.stats_scroll.offset().y) / hidden).clamp(0.0, 1.0)
+    }
+
+    fn begin_stats_drag(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.stats_drag = Some(NavDrag {
+            vertical: true,
+            origin: f32::from(event.position.y),
+            progress: self.stats_progress(),
+        });
+        cx.stop_propagation();
+    }
+
+    fn drag_stats(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.stats_drag else { return };
+        if event.pressed_button.is_none() {
+            self.stats_drag = None;
+            return;
+        }
+        let Some((thumb, track)) = self.stats_bar() else {
+            return;
+        };
+        let range = track - thumb;
+        if range <= 0.0 {
+            return;
+        }
+        let progress =
+            (drag.progress + (f32::from(event.position.y) - drag.origin) / range).clamp(0.0, 1.0);
+        let hidden = f32::from(self.stats_scroll.max_offset().height);
+        let current = self.stats_scroll.offset();
+        self.stats_scroll
+            .set_offset(point(current.x, px(-(progress * hidden))));
+        cx.notify();
+    }
+
+    fn end_stats_drag(&mut self, cx: &mut Context<Self>) {
+        if self.stats_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Move the Stats page by `delta` pixels; positive scrolls down.
+    fn scroll_stats_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let hidden = f32::from(self.stats_scroll.max_offset().height);
+        if hidden <= 0.0 || delta == 0.0 {
+            return;
+        }
+        let current = f32::from(self.stats_scroll.offset().y);
+        let next = (current - delta).clamp(-hidden, 0.0);
+        if next != current {
+            let offset = self.stats_scroll.offset();
+            self.stats_scroll.set_offset(point(offset.x, px(next)));
         }
         cx.notify();
     }
@@ -4493,9 +4574,8 @@ impl DiskApp {
         self.history = snapshot_dir()
             .map(|dir| disk_scan::cache::history(&dir, &self.last_root))
             .unwrap_or_default();
-        if self.history.len() > 24 {
-            self.history = self.history[self.history.len() - 24..].to_vec();
-        }
+        // The whole saved line stays in memory: the Stats calendar needs a
+        // year of points, while the growth card slices its own recent tail.
     }
 
     /// The comparison with the baseline, computed when either tree changes.
@@ -5328,23 +5408,29 @@ impl DiskApp {
 
     /// The growth line saved with every scan of the open root.
     fn history_card(&self, tree: &Arc<Node>) -> Div {
+        // The growth card keeps the recent tail readable; the Stats view is the
+        // place that draws the whole year.
+        let recent: &[HistoryPoint] = if self.history.len() > 24 {
+            &self.history[self.history.len() - 24..]
+        } else {
+            &self.history
+        };
         let mut body = div().flex().flex_col().px(px(12.0)).py(px(9.0)).gap(px(7.0));
-        if self.history.is_empty() {
+        if recent.is_empty() {
             body = body.child(empty_line(
                 "No saved scans yet. Every finished walk adds a point here.",
             ));
         } else {
-            let max = self
-                .history
+            let max = recent
                 .iter()
                 .map(|point| point.bytes)
                 .max()
                 .unwrap_or(0)
                 .max(1);
-            let first = &self.history[0];
-            let last = &self.history[self.history.len() - 1];
+            let first = &recent[0];
+            let last = &recent[recent.len() - 1];
             let mut bars = div().flex().items_end().gap(px(2.0)).h(px(52.0)).w_full();
-            for point in &self.history {
+            for point in recent {
                 let ratio = (point.bytes as f64 / max as f64) as f32;
                 bars = bars.child(
                     div()
@@ -5360,7 +5446,7 @@ impl DiskApp {
                         }),
                 );
             }
-            let line = if self.history.len() == 1 {
+            let line = if recent.len() == 1 {
                 format!(
                     "First point: {} on {}.",
                     theme::format_bytes(last.bytes),
@@ -5371,7 +5457,7 @@ impl DiskApp {
                 format!(
                     "{} across {} saved scans, from {} on {} to {} now.",
                     signed_bytes(grown),
-                    self.history.len(),
+                    recent.len(),
                     theme::format_bytes(first.bytes),
                     format_stamp(first.at),
                     theme::format_bytes(tree.size)
@@ -5401,6 +5487,842 @@ impl DiskApp {
                 "One point per finished scan".to_string(),
             ))
             .child(body)
+    }
+
+    // ---------------------------------------------------------------- stats
+
+    /// The Stats view: how often the volume is scanned, when those scans run,
+    /// and what the current scan is made of.
+    fn stats_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(index) = self.index.clone() else {
+            return self
+                .waiting_card("Stats", &self.waiting_message())
+                .into_any_element();
+        };
+        let Some(tree) = self.tree.clone() else {
+            return self
+                .waiting_card("Stats", &self.waiting_message())
+                .into_any_element();
+        };
+        self.ensure_history();
+        let stats = stats::build(
+            &self.history,
+            &tree,
+            &index,
+            SystemTime::now(),
+            self.stats_metric,
+        );
+
+        let mut page = div()
+            .id("stats-page")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            // The bar is drawn over this container, so the cards stop short
+            // of it instead of sliding underneath.
+            .pr(px(Self::INSIGHTS_BAR + 6.0))
+            .track_scroll(&self.stats_scroll)
+            .overflow_y_scroll();
+
+        page = page.child(self.stats_total_card(&stats));
+        page = page.child(self.stats_glance_row(&stats));
+        page = page.child(self.stats_calendar_card(&stats, cx));
+        page = page.child(self.stats_hours_card(&stats, cx));
+
+        // Two columns need room for the rankings beside the split. In a
+        // narrower window they stack, so neither has to shrink its content.
+        let wide = self.viewport.0 >= 1150.0;
+        let mut left = div()
+            .flex()
+            .flex_shrink_0()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.stats_weekday_card(&stats))
+            .child(self.stats_volumes_card());
+        let mut right = div()
+            .flex()
+            .flex_shrink_0()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.stats_folders_card(&stats))
+            .child(self.stats_types_card(&stats));
+        let pair = if wide {
+            left = left.flex_1().min_w_0();
+            right = right.flex_1().min_w_0();
+            div().flex().flex_row()
+        } else {
+            div().flex().flex_col()
+        };
+        page = page.child(pair.flex_shrink_0().gap(px(12.0)).child(left).child(right));
+
+        let mut page_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.drag_stats(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_stats_drag(cx)),
+            )
+            .child(page);
+        if let Some((thumb, track)) = self.stats_bar() {
+            let top = (track - thumb) * self.stats_progress();
+            page_wrap = page_wrap.child(
+                div()
+                    .absolute()
+                    .top(px(Self::INSIGHTS_BAR))
+                    .right(px(1.0))
+                    .h(px(track))
+                    .w(px(Self::INSIGHTS_BAR))
+                    .rounded_full()
+                    .bg(theme::track())
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(top))
+                            .w_full()
+                            .h(px(thumb))
+                            .rounded_full()
+                            .bg(theme::text_dim())
+                            .hover(|style| style.bg(theme::text()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.begin_stats_drag(event, cx);
+                                }),
+                            ),
+                    ),
+            );
+        } else if f32::from(self.stats_scroll.bounds().size.height) <= 1.0 {
+            // The bar needs the page's height, which only exists after the
+            // first paint. Ask for one more frame so it is there on a window
+            // that has otherwise gone idle.
+            cx.notify();
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .h(px(38.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Stats"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .child(match stats.first_day {
+                        Some(day) => format!(
+                            "Counting since {} · {} · {}",
+                            stats::format_date(day),
+                            count_label(stats.span_days as usize, "day", "days"),
+                            count_label(stats.scans as usize, "saved scan", "saved scans")
+                        ),
+                        None => "No saved scans yet".to_string(),
+                    }),
+            )
+            .child(div().flex_1())
+            .child(self.ghost_button("Refresh", true, cx, |this, cx| {
+                // The history file is re-read on the next paint.
+                this.history_root.clear();
+                cx.notify();
+            }));
+
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(px(10.0))
+                    .flex_1()
+                    .min_h_0()
+                    .child(page_wrap),
+            )
+            .into_any_element()
+    }
+
+    /// What this volume holds, split by kind of file.
+    fn stats_total_card(&self, stats: &stats::Stats) -> Div {
+        let mut bar = div()
+            .flex()
+            .h(px(8.0))
+            .w_full()
+            .rounded_full()
+            .overflow_hidden()
+            .bg(theme::track());
+        let mut legend = div().flex().flex_wrap().items_center().gap(px(14.0));
+
+        if stats.kinds.is_empty() {
+            bar = bar.child(div().h_full().w_full().bg(theme::accent()));
+            legend = legend.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(theme::text_faint())
+                    .child("No files were indexed."),
+            );
+        } else {
+            for share in &stats.kinds {
+                let color = share
+                    .category
+                    .map(category_color)
+                    .unwrap_or_else(|| theme::rest_color(1));
+                bar = bar.child(
+                    div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .w(relative(share.fraction.clamp(0.004, 1.0) as f32))
+                        .bg(color),
+                );
+                legend = legend.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(2.0)).bg(color))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(theme::text_dim())
+                                .child(share.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(theme::text_faint())
+                                .child(theme::format_percent(share.fraction)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(theme::text_faint())
+                                .child(theme::format_bytes(share.bytes)),
+                        ),
+                );
+            }
+        }
+
+        let note = if stats.scans > 0 {
+            format!(
+                "{} files · {} folders · about {} per saved scan",
+                theme::format_count(stats.total_files),
+                theme::format_count(stats.total_dirs),
+                theme::format_bytes(stats.average_bytes)
+            )
+        } else {
+            format!(
+                "{} files · {} folders",
+                theme::format_count(stats.total_files),
+                theme::format_count(stats.total_dirs)
+            )
+        };
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_faint())
+                            .child("TOTAL"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(theme::format_bytes(stats.total_bytes)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme::text_dim())
+                            .child(note),
+                    ),
+            )
+            .child(bar)
+            .child(legend)
+    }
+
+    /// Today, the past week, the streak and the busiest day.
+    fn stats_glance_row(&self, stats: &stats::Stats) -> Div {
+        let week_note = if stats.previous_week.scans > 0 {
+            let delta = (stats.week.scans as f64 - stats.previous_week.scans as f64)
+                / stats.previous_week.scans as f64;
+            format!("{} vs previous 7 days", signed_percent(delta))
+        } else if stats.week.scans > 0 {
+            "no scans the week before".to_string()
+        } else {
+            "no scans in the last 7 days".to_string()
+        };
+        let longest = match (stats.longest_streak, stats.longest_end) {
+            (0, _) => "no streak yet".to_string(),
+            (count, Some(end)) => format!(
+                "longest {} · until {}",
+                count_label(count as usize, "day", "days"),
+                stats::format_date(end)
+            ),
+            (count, None) => format!("longest {}", count_label(count as usize, "day", "days")),
+        };
+        let busiest_value = stats
+            .busiest
+            .map(|day| count_label(day.scans as usize, "scan", "scans"))
+            .unwrap_or_else(|| "—".to_string());
+        let busiest_note = match stats.busiest {
+            Some(day) => format!(
+                "{} · {}",
+                stats::format_date_weekday(day.ordinal),
+                theme::format_bytes(day.bytes)
+            ),
+            None => "no saved scans yet".to_string(),
+        };
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap(px(10.0))
+            .child(self.insight_stat(
+                "TODAY",
+                count_label(stats.today.scans as usize, "scan", "scans"),
+                format!("{} walked today", theme::format_bytes(stats.today.bytes)),
+            ))
+            .child(self.insight_stat(
+                "PAST 7 DAYS",
+                count_label(stats.week.scans as usize, "scan", "scans"),
+                week_note,
+            ))
+            .child(self.insight_stat(
+                "STREAK",
+                count_label(stats.streak as usize, "day", "days"),
+                longest,
+            ))
+            .child(self.insight_stat("BUSIEST DAY", busiest_value, busiest_note))
+    }
+
+    /// The year calendar: one column per week, one row per weekday.
+    fn stats_calendar_card(&self, stats: &stats::Stats, cx: &mut Context<Self>) -> Div {
+        // The grid is fixed at 53 columns; size the cells to the window so it
+        // fits without a horizontal scrollbar at the minimum width.
+        let cell = ((self.viewport.0 - PAD * 2.0 - NAV_W - 88.0) / stats::WEEKS as f32 - 3.0)
+            .clamp(8.0, 14.0);
+
+        let mut months_row = div().flex().flex_row().gap(px(3.0)).h(px(13.0)).pl(px(30.0));
+        for column in 0..stats::WEEKS {
+            let label = stats
+                .months
+                .iter()
+                .find(|mark| mark.column == column)
+                .map(|mark| mark.label)
+                .unwrap_or("");
+            months_row = months_row.child(
+                div()
+                    .w(px(cell))
+                    .flex_shrink_0()
+                    .text_size(px(8.0))
+                    .text_color(theme::text_faint())
+                    .child(label),
+            );
+        }
+
+        let mut labels = div().flex().flex_col().gap(px(3.0)).w(px(27.0)).flex_shrink_0();
+        for row in 0..7 {
+            labels = labels.child(
+                div()
+                    .h(px(cell))
+                    .flex()
+                    .items_center()
+                    .text_size(px(8.5))
+                    .text_color(theme::text_faint())
+                    .child(stats::weekday_abbr(row)),
+            );
+        }
+
+        let mut week_columns = div().flex().flex_row().gap(px(3.0));
+        for (column, week) in stats.weeks.iter().enumerate() {
+            let mut stack = div().flex().flex_col().gap(px(3.0));
+            for (row, cell_data) in week.iter().enumerate() {
+                let Some(day) = cell_data else {
+                    stack = stack.child(div().w(px(cell)).h(px(cell)));
+                    continue;
+                };
+                let mut block = div()
+                    .id(SharedString::from(format!("stats-day-{column}-{row}")))
+                    .w(px(cell))
+                    .h(px(cell))
+                    .rounded(px(2.0))
+                    .bg(if day.level == 0 {
+                        theme::track()
+                    } else {
+                        theme::accent()
+                    });
+                if day.level > 0 {
+                    block = block
+                        .opacity(0.25 + 0.1875 * day.level as f32)
+                        .cursor_pointer();
+                }
+                if day.today {
+                    block = block.border_1().border_color(theme::text());
+                }
+                let note = format!(
+                    "{} · {} · {}",
+                    stats::format_date_weekday(day.day.ordinal),
+                    count_label(day.day.scans as usize, "scan", "scans"),
+                    theme::format_bytes(day.day.bytes)
+                );
+                stack = stack.child(block.on_click(cx.listener(move |this, _, _, cx| {
+                    this.note = Some(note.clone());
+                    cx.notify();
+                })));
+            }
+            week_columns = week_columns.child(stack);
+        }
+
+        let grid = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(months_row)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(3.0))
+                    .child(labels)
+                    .child(week_columns),
+            );
+
+        let mut header = self.insight_header(
+            "Every day",
+            format!(
+                "{} of {} days active",
+                stats.active_days, stats.window_days
+            ),
+        );
+        let mut legend = div().flex().items_center().gap(px(3.0));
+        legend = legend.child(
+            div()
+                .text_size(px(8.5))
+                .text_color(theme::text_faint())
+                .child("Less"),
+        );
+        for level in 1..=4 {
+            legend = legend.child(
+                div()
+                    .w(px(9.0))
+                    .h(px(9.0))
+                    .rounded(px(2.0))
+                    .bg(theme::accent())
+                    .opacity(0.25 + 0.1875 * level as f32),
+            );
+        }
+        legend = legend.child(
+            div()
+                .text_size(px(8.5))
+                .text_color(theme::text_faint())
+                .child("More"),
+        );
+        legend = legend.child(div().w(px(8.0)));
+        legend = legend.child(
+            div()
+                .text_size(px(8.5))
+                .text_color(theme::text_faint())
+                .child("Past year"),
+        );
+        header = header.child(legend);
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(header)
+            .child(div().px(px(12.0)).py(px(10.0)).child(grid))
+    }
+
+    fn stats_metric_button(
+        &self,
+        label: &'static str,
+        metric: stats::Metric,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.stats_metric == metric;
+        div()
+            .id(SharedString::from(format!("stats-metric-{label}")))
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .text_size(px(9.5))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(if active {
+                theme::accent_soft()
+            } else {
+                theme::surface_alt()
+            })
+            .text_color(if active {
+                theme::text()
+            } else {
+                theme::text_dim()
+            })
+            .hover(|style| style.bg(theme::surface_alt()).text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.stats_metric != metric {
+                    this.stats_metric = metric;
+                    cx.notify();
+                }
+            }))
+            .child(label)
+    }
+
+    /// The hour histogram, with the four parts of the day underneath.
+    fn stats_hours_card(&self, stats: &stats::Stats, cx: &mut Context<Self>) -> Div {
+        let mut header = self.insight_header(
+            "Time of day",
+            match stats.peak_hour {
+                Some(hour) => format!("busiest {:02}:00–{:02}:00", hour, (hour + 1) % 24),
+                None => "no saved scans yet".to_string(),
+            },
+        );
+        for metric in [
+            stats::Metric::Scans,
+            stats::Metric::Bytes,
+            stats::Metric::Files,
+        ] {
+            header = header.child(self.stats_metric_button(metric.label(), metric, cx));
+        }
+
+        let max = stats.hours.iter().copied().max().unwrap_or(0).max(1);
+        let mut bars = div().flex().items_end().gap(px(3.0)).h(px(96.0)).w_full();
+        for (hour, &value) in stats.hours.iter().enumerate() {
+            let ratio = value as f32 / max as f32;
+            bars = bars.child(
+                div()
+                    .flex_1()
+                    .min_w(px(2.0))
+                    .h(px((ratio.max(0.025) * 96.0).max(2.0)))
+                    .rounded_t(px(2.0))
+                    .bg(theme::accent())
+                    .opacity(if stats.peak_hour == Some(hour) { 1.0 } else { 0.45 }),
+            );
+        }
+
+        let mut axis = div().flex().w_full().pt(px(3.0));
+        for slot in 0..8 {
+            axis = axis.child(
+                div()
+                    .flex_1()
+                    .text_size(px(8.5))
+                    .text_color(theme::text_faint())
+                    .child(format!("{:02}:00", slot * 3)),
+            );
+        }
+
+        let band_total = stats.bands.iter().sum::<u64>().max(1);
+        let mut bands = div().flex().w_full().pt(px(8.0));
+        for (index, label) in ["Night", "Morning", "Afternoon", "Evening"]
+            .iter()
+            .enumerate()
+        {
+            let fraction = stats.bands[index] as f64 / band_total as f64;
+            bands = bands.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(theme::text_faint())
+                            .child(label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(theme::text_dim())
+                            .child(theme::format_percent(fraction)),
+                    ),
+            );
+        }
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .child(bars)
+                    .child(axis)
+                    .child(bands),
+            )
+    }
+
+    fn stats_weekday_card(&self, stats: &stats::Stats) -> Div {
+        let max = stats.weekdays.iter().copied().max().unwrap_or(0).max(1);
+        let total: u64 = stats.weekdays.iter().sum();
+        let busiest = stats.peak_weekday.map(stats::weekday_name).unwrap_or("—");
+        let mut rows = div().flex().flex_col();
+        for index in 0..7 {
+            let value = stats.weekdays[index];
+            let fraction = if total > 0 {
+                value as f64 / total as f64
+            } else {
+                0.0
+            };
+            let amount = match self.stats_metric {
+                stats::Metric::Scans => theme::format_count(value),
+                stats::Metric::Bytes => theme::format_bytes(value),
+                stats::Metric::Files => theme::format_count(value),
+            };
+            rows = rows.child(self.stats_bar_row(
+                stats::weekday_abbr(index).to_string(),
+                theme::format_percent(fraction),
+                value as f32 / max as f32,
+                theme::accent().into(),
+                amount,
+            ));
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(self.insight_header("Day of the week", format!("busiest on {busiest}")))
+            .child(rows)
+    }
+
+    /// One bar row: a label, the proportional fill, its share and the amount.
+    fn stats_bar_row(
+        &self,
+        label: String,
+        percent: String,
+        ratio: f32,
+        color: Hsla,
+        note: String,
+    ) -> Div {
+        div()
+            .h(px(27.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .w(px(128.0))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(theme::track())
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .w(relative(ratio.clamp(0.004, 1.0)))
+                            .bg(color),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(44.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_size(px(9.5))
+                    .text_color(theme::text_faint())
+                    .child(percent),
+            )
+            .child(
+                div()
+                    .w(px(76.0))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_right()
+                    .text_size(px(9.5))
+                    .text_color(theme::text_faint())
+                    .child(note),
+            )
+    }
+
+    /// The scan root's own folders, biggest first.
+    fn stats_folders_card(&self, stats: &stats::Stats) -> Div {
+        let max = stats.folders.iter().map(|share| share.bytes).max().unwrap_or(0).max(1);
+        let mut rows = div().flex().flex_col();
+        if stats.folders.is_empty() {
+            rows = rows.child(empty_line("This scan has no folders."));
+        }
+        for share in &stats.folders {
+            rows = rows.child(self.stats_bar_row(
+                short_name(&share.label, 26),
+                theme::format_percent(share.fraction),
+                share.bytes as f32 / max as f32,
+                theme::accent().into(),
+                theme::format_bytes(share.bytes),
+            ));
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(self.insight_header(
+                "Top folders",
+                format!(
+                    "{} folders · biggest first",
+                    theme::format_count(stats.total_dirs)
+                ),
+            ))
+            .child(rows)
+    }
+
+    /// The biggest extensions in the current scan.
+    fn stats_types_card(&self, stats: &stats::Stats) -> Div {
+        let max = stats.exts.iter().map(|share| share.bytes).max().unwrap_or(0).max(1);
+        let mut rows = div().flex().flex_col();
+        if stats.exts.is_empty() {
+            rows = rows.child(empty_line("The scan did not index any extensions."));
+        }
+        for share in &stats.exts {
+            let color = share
+                .category
+                .map(category_color)
+                .unwrap_or_else(|| theme::rest_color(1));
+            rows = rows.child(self.stats_bar_row(
+                share.label.clone(),
+                theme::format_percent(share.fraction),
+                share.bytes as f32 / max as f32,
+                color,
+                theme::format_bytes(share.bytes),
+            ));
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(self.insight_header(
+                "File types",
+                "extensions by bytes".to_string(),
+            ))
+            .child(rows)
+    }
+
+    /// Every volume's capacity, so the page says where the scanned one sits.
+    fn stats_volumes_card(&self) -> Div {
+        let mut rows = div().flex().flex_col();
+        if self.drives.is_empty() {
+            rows = rows.child(empty_line("No volumes reported."));
+        }
+        for drive in &self.drives {
+            let used = drive.total.saturating_sub(drive.free);
+            let fraction = if drive.total > 0 {
+                used as f64 / drive.total as f64
+            } else {
+                0.0
+            };
+            let label = if drive.label.is_empty() {
+                drive.root.clone()
+            } else {
+                format!("{} {}", drive.root, drive.label)
+            };
+            let color = if fraction >= 0.9 {
+                theme::danger()
+            } else {
+                theme::accent()
+            };
+            rows = rows.child(self.stats_bar_row(
+                short_name(&label, 26),
+                theme::format_percent(fraction),
+                fraction as f32,
+                color.into(),
+                format!("{} free", theme::format_bytes(drive.free)),
+            ));
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(self.insight_header("Volumes", "Capacity right now".to_string()))
+            .child(rows)
     }
 
     /// Write an HTML report of the open scan: totals, ages, kinds, biggest
@@ -6530,7 +7452,8 @@ impl DiskApp {
                     .child(self.view_button(View::Files, cx))
                     .child(self.view_button(View::Folders, cx))
                     .child(self.view_button(View::Types, cx))
-                    .child(self.view_button(View::Insights, cx)),
+                    .child(self.view_button(View::Insights, cx))
+                    .child(self.view_button(View::Stats, cx)),
             );
         // The metric toggle re-proportions a chart. The details table, the file
         // list and the type totals each carry their own numbers, so the buttons
@@ -6637,6 +7560,7 @@ impl DiskApp {
             View::Folders => "▤",
             View::Types => "◆",
             View::Insights => "✦",
+            View::Stats => "▥",
         };
         div()
             .id(SharedString::from(format!("view-{glyph}")))
@@ -6840,6 +7764,9 @@ impl DiskApp {
         }
         if self.view == View::Insights {
             return self.insights_area(cx).into_any_element();
+        }
+        if self.view == View::Stats {
+            return self.stats_area(cx).into_any_element();
         }
 
         let Some(chart) = self.chart.clone() else {
@@ -7651,6 +8578,33 @@ impl DiskApp {
                 _ => {}
             }
         }
+        // The Stats page scrolls the same way while it is open.
+        if self.view == View::Stats {
+            let page = f32::from(self.stats_scroll.bounds().size.height).max(160.0);
+            match event.keystroke.key.as_str() {
+                "pagedown" => {
+                    self.scroll_stats_by(page * 0.9, cx);
+                    return;
+                }
+                "pageup" => {
+                    self.scroll_stats_by(-page * 0.9, cx);
+                    return;
+                }
+                "home" => {
+                    self.scroll_stats_by(-(f32::MAX / 4.0), cx);
+                    return;
+                }
+                "end" => {
+                    self.scroll_stats_by(f32::MAX / 4.0, cx);
+                    return;
+                }
+                "arrowdown" | "arrowright" => {
+                    self.scroll_stats_by(48.0, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match event.keystroke.key.as_str() {
             "escape" => {
                 if self.update_open {
@@ -7683,7 +8637,7 @@ impl DiskApp {
                 self.begin_search(cx)
             }
             "/" => self.begin_search(cx),
-            // 1 - 8 pick the view, like the toolbar buttons.
+            // 1 - 9 pick the view, like the toolbar buttons.
             "1" => self.set_view(View::Rings, cx),
             "2" => self.set_view(View::Treemap, cx),
             "3" => self.set_view(View::Heatmap, cx),
@@ -7692,6 +8646,7 @@ impl DiskApp {
             "6" => self.set_view(View::Folders, cx),
             "7" => self.set_view(View::Types, cx),
             "8" => self.set_view(View::Insights, cx),
+            "9" => self.set_view(View::Stats, cx),
             // Enter opens what is selected: a folder in the details table, or
             // the folder holding the selected file in the file list.
             "enter" => match self.view {
@@ -9206,6 +10161,15 @@ fn signed_bytes(delta: i64) -> String {
         format!("−{}", theme::format_bytes(delta.unsigned_abs()))
     } else {
         "0 B".to_string()
+    }
+}
+
+/// A signed change for the Stats view: `▲ 32%`, `▼ 12%`.
+fn signed_percent(delta: f64) -> String {
+    if delta >= 0.0 {
+        format!("▲ {}", theme::format_percent(delta))
+    } else {
+        format!("▼ {}", theme::format_percent(-delta))
     }
 }
 

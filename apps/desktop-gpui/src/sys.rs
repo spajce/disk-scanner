@@ -272,12 +272,25 @@ pub fn format_timestamp(stamp: std::time::SystemTime) -> Option<String> {
     format_local(stamp)
 }
 
-/// UTC → the machine's current time zone, then month/day/year and a 12-hour
-/// clock. `SYSTEMTIME`/`TzSpecificLocalTime` are used rather than arithmetic
-/// because they follow the zone (and its daylight-saving rules) Windows has
-/// configured for the user.
+/// One timestamp split into the parts of the machine's own clock.
+///
+/// The Stats calendar groups scans by the day the user actually scanned, and
+/// the hour-of-day chart by their local hour, so those views cannot work from
+/// UTC. The zone and its daylight-saving rules are applied by the platform,
+/// the same way the Details table's timestamps are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    /// 0 is Sunday, matching both `SYSTEMTIME` and `tm`.
+    pub weekday: u32,
+}
+
 #[cfg(windows)]
-fn format_local(stamp: std::time::SystemTime) -> Option<String> {
+pub fn local_parts(stamp: std::time::SystemTime) -> Option<LocalTime> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
@@ -313,21 +326,18 @@ fn format_local(stamp: std::time::SystemTime) -> Option<String> {
         }
     }
 
-    let hour = match local.wHour % 12 {
-        0 => 12,
-        other => other,
-    };
-    let suffix = if local.wHour < 12 { "am" } else { "pm" };
-    Some(format!(
-        "{}/{}/{} {}:{:02} {}",
-        local.wMonth, local.wDay, local.wYear, hour, local.wMinute, suffix
-    ))
+    Some(LocalTime {
+        year: local.wYear as i32,
+        month: local.wMonth as u32,
+        day: local.wDay as u32,
+        hour: local.wHour as u32,
+        minute: local.wMinute as u32,
+        weekday: local.wDayOfWeek as u32,
+    })
 }
 
-/// The same shape through `localtime_r`: the C library applies the zone and its
-/// daylight-saving rules, so the printed clock matches the desktop clock.
 #[cfg(unix)]
-fn format_local(stamp: std::time::SystemTime) -> Option<String> {
+pub fn local_parts(stamp: std::time::SystemTime) -> Option<LocalTime> {
     let seconds = stamp.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `tm` is a stack value written by `localtime_r`, and the input is
@@ -335,19 +345,28 @@ fn format_local(stamp: std::time::SystemTime) -> Option<String> {
     if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
         return None;
     }
-    let hour = match tm.tm_hour % 12 {
+    Some(LocalTime {
+        year: tm.tm_year + 1900,
+        month: (tm.tm_mon + 1) as u32,
+        day: tm.tm_mday as u32,
+        hour: tm.tm_hour as u32,
+        minute: tm.tm_min as u32,
+        weekday: tm.tm_wday as u32,
+    })
+}
+
+/// UTC → the machine's current time zone, then month/day/year and a 12-hour
+/// clock.
+fn format_local(stamp: std::time::SystemTime) -> Option<String> {
+    let local = local_parts(stamp)?;
+    let hour = match local.hour % 12 {
         0 => 12,
         other => other,
     };
-    let suffix = if tm.tm_hour < 12 { "am" } else { "pm" };
+    let suffix = if local.hour < 12 { "am" } else { "pm" };
     Some(format!(
         "{}/{}/{} {}:{:02} {}",
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_year + 1900,
-        hour,
-        tm.tm_min,
-        suffix
+        local.month, local.day, local.year, hour, local.minute, suffix
     ))
 }
 
