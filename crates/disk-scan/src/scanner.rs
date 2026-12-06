@@ -23,7 +23,8 @@ use std::os::windows::ffi::OsStringExt;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::index::{Ages, Bucket, Buckets, Category, DirHit, FileIndex, ScanIndex};
+use crate::filter::Excludes;
+use crate::index::{Ages, Bucket, Buckets, Category, DirHit, FileIndex, ScanIndex, SizeHist};
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT` — junctions, mount points and friends.
 #[cfg(windows)]
@@ -146,13 +147,31 @@ pub struct NodeDto {
     pub children: Vec<NodeDto>,
 }
 
-/// Walk `root` and return the raw tree.
+/// How a walk should treat the tree.
+#[derive(Clone, Debug, Default)]
+pub struct ScanOptions {
+    /// Folders skipped whole. Their files never reach the tree, the index or
+    /// the counters, so an excluded build cache costs nothing to scan.
+    pub excludes: Excludes,
+}
+
+/// Walk `root` and return the raw tree with no exclusions.
 ///
 /// A caller that only draws the tree skips the folder ranking and the final
 /// pass over the index: those are only built by [`scan_indexed`] and its
 /// pausable twin.
 pub fn scan(root: &Path, cancel: &AtomicBool, counters: &ScanCounters) -> Result<RawNode, String> {
-    walk_volume(root, cancel, None, counters).map(|(raw, _)| raw)
+    scan_with_options(root, cancel, counters, &ScanOptions::default())
+}
+
+/// [`scan`] with folder exclusions.
+pub fn scan_with_options(
+    root: &Path,
+    cancel: &AtomicBool,
+    counters: &ScanCounters,
+    options: &ScanOptions,
+) -> Result<RawNode, String> {
+    walk_volume(root, cancel, None, counters, options).map(|(raw, _)| raw)
 }
 
 /// [`scan`] plus the whole-scan file index behind the file and type views.
@@ -161,7 +180,17 @@ pub fn scan_indexed(
     cancel: &AtomicBool,
     counters: &ScanCounters,
 ) -> Result<(RawNode, ScanIndex), String> {
-    scan_with(root, cancel, None, counters)
+    scan_indexed_with_options(root, cancel, counters, &ScanOptions::default())
+}
+
+/// [`scan_indexed`] with folder exclusions.
+pub fn scan_indexed_with_options(
+    root: &Path,
+    cancel: &AtomicBool,
+    counters: &ScanCounters,
+    options: &ScanOptions,
+) -> Result<(RawNode, ScanIndex), String> {
+    scan_with(root, cancel, None, counters, options)
 }
 
 /// Walk `root` like [`scan`], but hold still while `pause` is set.
@@ -175,7 +204,18 @@ pub fn scan_pausable(
     pause: &AtomicBool,
     counters: &ScanCounters,
 ) -> Result<RawNode, String> {
-    walk_volume(root, cancel, Some(pause), counters).map(|(raw, _)| raw)
+    scan_pausable_with_options(root, cancel, pause, counters, &ScanOptions::default())
+}
+
+/// [`scan_pausable`] with folder exclusions.
+pub fn scan_pausable_with_options(
+    root: &Path,
+    cancel: &AtomicBool,
+    pause: &AtomicBool,
+    counters: &ScanCounters,
+    options: &ScanOptions,
+) -> Result<RawNode, String> {
+    walk_volume(root, cancel, Some(pause), counters, options).map(|(raw, _)| raw)
 }
 
 /// [`scan_pausable`] with the file index.
@@ -185,7 +225,18 @@ pub fn scan_pausable_indexed(
     pause: &AtomicBool,
     counters: &ScanCounters,
 ) -> Result<(RawNode, ScanIndex), String> {
-    scan_with(root, cancel, Some(pause), counters)
+    scan_pausable_indexed_with_options(root, cancel, pause, counters, &ScanOptions::default())
+}
+
+/// [`scan_pausable_indexed`] with folder exclusions.
+pub fn scan_pausable_indexed_with_options(
+    root: &Path,
+    cancel: &AtomicBool,
+    pause: &AtomicBool,
+    counters: &ScanCounters,
+    options: &ScanOptions,
+) -> Result<(RawNode, ScanIndex), String> {
+    scan_with(root, cancel, Some(pause), counters, options)
 }
 
 fn scan_with(
@@ -193,8 +244,9 @@ fn scan_with(
     cancel: &AtomicBool,
     pause: Option<&AtomicBool>,
     counters: &ScanCounters,
+    options: &ScanOptions,
 ) -> Result<(RawNode, ScanIndex), String> {
-    let (raw, index) = walk_volume(root, cancel, pause, counters)?;
+    let (raw, index) = walk_volume(root, cancel, pause, counters, options)?;
     let mut index = index.finish();
     // The folder rankings are whole-tree facts: a folder's size is only final
     // once its whole subtree has been read, which no worker knows. They are
@@ -215,6 +267,7 @@ fn walk_volume(
     cancel: &AtomicBool,
     pause: Option<&AtomicBool>,
     counters: &ScanCounters,
+    options: &ScanOptions,
 ) -> Result<(RawNode, FileIndex), String> {
     let meta = std::fs::metadata(root)
         .map_err(|err| format!("Cannot open {}: {}", root.display(), err))?;
@@ -224,7 +277,7 @@ fn walk_volume(
     // The index is fed by every worker, so it is created before the pool and
     // read after the walk unwinds.
     let index = FileIndex::new();
-    let walk_root = || walk(root, cancel, pause, counters, &index, 0);
+    let walk_root = || walk(root, cancel, pause, counters, &index, options, 0);
     // The pool is chosen per scan: a spinning disk and an SSD want opposite
     // amounts of concurrency, and the root is what decides which one this is.
     let raw = match walk_pool(root) {
@@ -376,6 +429,8 @@ struct Listing {
     buckets: Buckets,
     /// Last-write dates for every file in this directory.
     ages: Ages,
+    /// Size classes for every file in this directory.
+    sizes: SizeHist,
     /// Per-extension totals, keyed by the packed key rather than a label, so
     /// listing a directory allocates nothing for the extensions it meets.
     exts: HashMap<u64, Bucket>,
@@ -392,6 +447,7 @@ impl Listing {
         Listing {
             subdirs: Vec::new(),
             files: Vec::new(),
+            sizes: SizeHist::default(),
             buckets: Buckets::default(),
             ages: Ages::new(ages_base),
             exts: HashMap::new(),
@@ -678,6 +734,7 @@ fn read_dir_fast(
                     listing.bytes += size;
                     listing.buckets.add(Category::of_wide(name), size);
                     listing.ages.add(modified, size);
+                    listing.sizes.add(size);
                     // Counted from the raw name, so a file too small or too
                     // plain to earn a path still contributes to the breakdown.
                     if let Some(key) = ext_key_wide(name) {
@@ -768,6 +825,7 @@ fn list_dir(
         listing.bytes += size;
         listing.buckets.add(Category::of_path(&path), size);
         listing.ages.add(modified, size);
+        listing.sizes.add(size);
         // The extension comes from the file name alone, so a file too small to
         // earn a path in the tree still contributes to the breakdown.
         if let Some(key) = path.file_name().and_then(|name| ext_key_bytes(name.as_bytes())) {
@@ -819,6 +877,7 @@ fn walk(
     pause: Option<&AtomicBool>,
     counters: &ScanCounters,
     index: &FileIndex,
+    options: &ScanOptions,
     depth: usize,
 ) -> RawNode {
     let mut node = RawNode {
@@ -874,7 +933,7 @@ fn walk(
 
     // One pass gives names, attributes and sizes together, with hard links
     // resolved as the entries are read.
-    let listing = match list_dir(dir, &counters.links, index) {
+    let mut listing = match list_dir(dir, &counters.links, index) {
         Some(listing) => listing,
         None => {
             // Not readable (protected, in use, ...) — skip silently but count
@@ -885,6 +944,15 @@ fn walk(
             return node;
         }
     };
+
+    // Exclusions are checked at the directory boundary, before any work is
+    // spent on the subtree. The folder is absent from the tree as if it did
+    // not exist, and its bytes never reach the counters.
+    if !options.excludes.is_empty() {
+        listing
+            .subdirs
+            .retain(|subdir| !options.excludes.matches(subdir));
+    }
 
     node.size = listing.bytes;
     node.files = listing.files_seen;
@@ -900,6 +968,7 @@ fn walk(
     }
     index.add_buckets(&listing.buckets);
     index.add_ages(&listing.ages);
+    index.add_sizes(&listing.sizes);
     index.add_exts(&listing.exts);
 
     // Split whenever a directory actually branches. Rayon steals the work, so
@@ -910,13 +979,13 @@ fn walk(
         listing
             .subdirs
             .par_iter()
-            .map(|subdir| walk(subdir, cancel, pause, counters, index, depth + 1))
+            .map(|subdir| walk(subdir, cancel, pause, counters, index, options, depth + 1))
             .collect()
     } else {
         listing
             .subdirs
             .iter()
-            .map(|subdir| walk(subdir, cancel, pause, counters, index, depth + 1))
+            .map(|subdir| walk(subdir, cancel, pause, counters, index, options, depth + 1))
             .collect()
     };
 
@@ -1338,6 +1407,36 @@ mod tests {
 
     fn scan_tree(path: &Path) -> RawNode {
         scan(path, &AtomicBool::new(false), &ScanCounters::new()).unwrap()
+    }
+
+    #[test]
+    fn an_excluded_folder_is_absent_from_the_tree_and_the_index() {
+        let tree = TempTree::new("exclude");
+        tree.file("keep/a.bin", 4096);
+        tree.file("cache/b.bin", 8192);
+        tree.file("cache/nested/c.bin", 16384);
+
+        let cancel = AtomicBool::new(false);
+        let counters = ScanCounters::new();
+        let options = ScanOptions {
+            excludes: Excludes::new(["cache"]),
+        };
+        let (raw, index) =
+            scan_indexed_with_options(&tree.0, &cancel, &counters, &options).unwrap();
+
+        assert_eq!(raw.files, 1, "only the kept folder's file was walked");
+        assert_eq!(index.total().files, 1);
+        assert_eq!(index.sizes.total().files, 1);
+        assert!(
+            raw.children.iter().all(|child| child.name != "cache"),
+            "the excluded folder must not be drawn"
+        );
+        assert!(raw.children.iter().any(|child| child.name == "keep"));
+        assert_eq!(
+            counters.files.load(Ordering::Relaxed),
+            1,
+            "the counters see the same walk the tree does"
+        );
     }
 
     /// What the walk is expected to report for one file: the space it takes on

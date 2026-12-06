@@ -34,6 +34,9 @@ Building from source — including Intel Macs — is described [below](#building
 
 - **One pass, cancellable.** A volume or a folder, stoppable at any time; *Stop* parks the
   walk with its counters and *Continue* resumes it.
+- **Leave folders out.** An exclude list of folder names, wildcards or paths is checked
+  before the walker enters a directory, so build caches, version-control folders and backup
+  volumes never reach the tree, the totals or the file index.
 - **Eight views of the same tree** (`1` – `8`, or the buttons in the top bar):
   - **Rings** — a zoomable sunburst, one ring per folder level. Click a slice to open a
     folder; hover to trace its ancestry.
@@ -48,7 +51,8 @@ Building from source — including Intel Macs — is described [below](#building
     the shell's own menu.
   - **Files** — the biggest files anywhere in the scan, whatever folder they sit in, with
     their folder, size, date modified and kind. Sort on any column, filter to one kind or
-    extension, type in the search box to narrow the list by name or folder, then open the
+    extension, narrow the list by minimum size, by last-write age, or to temporary files and
+    cache folders, type in the search box to narrow it by name or folder, then open the
     containing folder, reveal the file, move it to the Recycle Bin, or export the list as
     CSV. The rows are virtualised, so the whole list scrolls smoothly.
   - **Folders** — the folders holding the most space anywhere in the scan, biggest first,
@@ -64,10 +68,12 @@ Building from source — including Intel Macs — is described [below](#building
   - **Insights** — how old the files are, what changed since the scan before this one, and
     how the volume has grown. The age chart groups the scan by last-write year, so a drive
     full of untouched archives reads differently from one holding this week's downloads.
-    Below it, the oldest large files are listed with their age and folder (the same reveal
-    and Recycle Bin actions as the Files view), the biggest added, removed, grown and shrunk
-    folders are one click from the details table, and a growth line plots every saved scan.
-    *Export report* writes the whole thing to a self-contained HTML file.
+    A second chart groups every counted file into eight size classes, which separates a
+    volume made of many tiny files from one holding a few huge videos. Below them, the
+    oldest large files are listed with their age and folder (the same reveal and Recycle Bin
+    actions as the Files view), the biggest added, removed, grown and shrunk folders are one
+    click from the details table, and a growth line plots every saved scan. *Export report*
+    writes the whole thing to a self-contained HTML file.
 - **Duplicate finder** — from the Files view, compare the files of 1 MB and up by their
   contents: sizes first, then the start of each file, then the whole file for the survivors
   only. Identical copies are grouped with the space they waste, and the same toolbar reveals
@@ -104,10 +110,12 @@ Everything is drawn by the app itself; there is no webview in the window.
 ## How it works
 
 The walk is a single pass: each directory is listed with one call that already carries names,
-sizes and attributes, and its subdirectories are handed to a work-stealing pool. Before
-anything is drawn the tree is compacted — children sorted, items too small to draw folded into
-their folder, single-child chains merged, depth and node count capped — so a volume with
-millions of files still lays out smoothly.
+sizes and attributes, and its subdirectories are handed to a work-stealing pool. Folders on
+the exclude list are pruned at the directory boundary, so the walker never opens them and
+their bytes stay out of the tree, the file index and every ranking. Before anything is drawn
+the tree is compacted — children sorted, items too small to draw folded into their folder,
+single-child chains merged, depth and node count capped — so a volume with millions of files
+still lays out smoothly.
 
 Sizes are what the disk actually holds: compressed, sparse and cloud placeholder files are
 measured by their allocated size, hard links are counted once, and symlinks and other reparse
@@ -115,7 +123,8 @@ points are skipped so nothing is counted twice.
 
 The same pass keeps a small index beside the tree: the largest files on the whole volume, the
 total size and count of each kind of file and of each extension, the bytes written per
-calendar year, the biggest folders, and the folders that hold nothing at all. It is capped on
+calendar year, the distribution of files across size classes, the biggest folders, and the
+folders that hold nothing at all. It is capped on
 purpose — tens of thousands of rows, not millions — so it fits in the snapshot, and the
 Files, Folders, Types and Insights views are ready as soon as the walk finishes, or on the
 first frame after a restart. The duplicate search is the one thing that reads files again:
@@ -183,10 +192,11 @@ scripts\rust-env.ps1 cargo run               # debug build, opens the last scann
 scripts\rust-env.ps1 cargo test
 ```
 
-The app remembers the last scanned folder in `last-root.txt` and rescans it on start. Its
-folder is `%APPDATA%\disk-scanner` on Windows, `~/Library/Application Support/disk-scanner`
-on macOS and `$XDG_CONFIG_HOME/disk-scanner` (or `~/.config/disk-scanner`) on Linux. A volume
-already walked in this session repaints instantly from memory. A finished walk is also written
+The app remembers the last scanned folder in `last-root.txt` and rescans it on start; the
+folder exclusion list lives beside it in `exclusions.txt`. That folder is
+`%APPDATA%\disk-scanner` on Windows, `~/Library/Application Support/disk-scanner` on macOS
+and `$XDG_CONFIG_HOME/disk-scanner` (or `~/.config/disk-scanner`) on Linux. A volume already
+walked in this session repaints instantly from memory. A finished walk is also written
 to the `snapshots` folder there, so the first frame of the next run draws the previous tree
 instead of waiting for the walk to finish; the newest four snapshots are kept, the tree each
 one replaced is kept beside it as the comparison baseline, and the walk refreshes them behind

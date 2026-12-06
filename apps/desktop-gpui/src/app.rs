@@ -19,9 +19,9 @@ use gpui::{
 };
 
 use disk_scan::{
-    find_duplicates, list_drives, scan_pausable_indexed, to_dto, Ages, Category, DriveInfo,
-    DupGroup, DuplicateScan, FileHit, HistoryPoint, ScanCounters, ScanIndex, ScanMeta, AGE_OLDER,
-    AGE_UNKNOWN, TOP_EXTS,
+    find_duplicates, list_drives, scan_pausable_indexed_with_options, to_dto, Ages, Category,
+    DriveInfo, DupGroup, DuplicateScan, Excludes, FileHit, HistoryPoint, ScanCounters, ScanIndex,
+    ScanMeta, ScanOptions, AGE_OLDER, AGE_UNKNOWN, SIZE_LABELS, TOP_EXTS,
 };
 
 use crate::model::{
@@ -381,6 +381,7 @@ struct ReportData {
     kinds: Vec<(String, u64, u64)>,
     exts: Vec<(String, u64, u64)>,
     bands: Vec<(String, u64, u64)>,
+    sizes: Vec<(String, u64, u64)>,
     folders: Vec<(String, u64)>,
     largest: Vec<FileHit>,
     oldest: Vec<FileHit>,
@@ -412,6 +413,153 @@ enum FileSort {
     Size,
     Modified,
     Kind,
+}
+
+/// Files view: the smallest file the table lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SizeFloor {
+    Any,
+    OneMb,
+    TenMb,
+    HundredMb,
+    OneGb,
+}
+
+impl SizeFloor {
+    fn next(self) -> Self {
+        match self {
+            SizeFloor::Any => SizeFloor::OneMb,
+            SizeFloor::OneMb => SizeFloor::TenMb,
+            SizeFloor::TenMb => SizeFloor::HundredMb,
+            SizeFloor::HundredMb => SizeFloor::OneGb,
+            SizeFloor::OneGb => SizeFloor::Any,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SizeFloor::Any => "Size",
+            SizeFloor::OneMb => "≥ 1 MB",
+            SizeFloor::TenMb => "≥ 10 MB",
+            SizeFloor::HundredMb => "≥ 100 MB",
+            SizeFloor::OneGb => "≥ 1 GB",
+        }
+    }
+
+    fn admits(self, size: u64) -> bool {
+        match self {
+            SizeFloor::Any => true,
+            SizeFloor::OneMb => size >= 1024 * 1024,
+            SizeFloor::TenMb => size >= 10 * 1024 * 1024,
+            SizeFloor::HundredMb => size >= 100 * 1024 * 1024,
+            SizeFloor::OneGb => size >= 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// Files view: how recently a file was written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AgeFilter {
+    Any,
+    Week,
+    Month,
+    Year,
+    OlderYear,
+    OlderThree,
+}
+
+impl AgeFilter {
+    fn next(self) -> Self {
+        match self {
+            AgeFilter::Any => AgeFilter::Week,
+            AgeFilter::Week => AgeFilter::Month,
+            AgeFilter::Month => AgeFilter::Year,
+            AgeFilter::Year => AgeFilter::OlderYear,
+            AgeFilter::OlderYear => AgeFilter::OlderThree,
+            AgeFilter::OlderThree => AgeFilter::Any,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            AgeFilter::Any => "Age",
+            AgeFilter::Week => "≤ 7 days",
+            AgeFilter::Month => "≤ 30 days",
+            AgeFilter::Year => "≤ 1 year",
+            AgeFilter::OlderYear => "≥ 1 year",
+            AgeFilter::OlderThree => "≥ 3 years",
+        }
+    }
+
+    fn admits(self, modified: i64, now: i64) -> bool {
+        if self == AgeFilter::Any {
+            return true;
+        }
+        if modified < 0 {
+            return false;
+        }
+        let age = now.saturating_sub(modified).max(0);
+        const DAY: i64 = 24 * 60 * 60;
+        match self {
+            AgeFilter::Any => true,
+            AgeFilter::Week => age <= 7 * DAY,
+            AgeFilter::Month => age <= 30 * DAY,
+            AgeFilter::Year => age <= 365 * DAY,
+            AgeFilter::OlderYear => age > 365 * DAY,
+            AgeFilter::OlderThree => age > 3 * 365 * DAY,
+        }
+    }
+}
+
+/// Files view: which of the scan's files are listed, and in what order.
+///
+/// The table holds indices into [`ScanIndex::files`] rather than copies: the
+/// list can be twenty thousand rows, and re-sorting offsets is cheap enough to
+/// do on every header click.
+struct FileTable {
+    sort: FileSort,
+    ascending: bool,
+    /// A kind or an extension picked in the Types view, or `None` for the whole
+    /// scan.
+    filter: Option<FileFilter>,
+    /// What was typed into the search box, lower-cased once so a frame never
+    /// folds every path again.
+    query: String,
+    /// The minimum size the table lists.
+    size_floor: SizeFloor,
+    /// How recently the file was written.
+    age: AgeFilter,
+    /// Only files that look like leftovers: temp/cache extensions and folders.
+    temp_only: bool,
+    rows: Vec<usize>,
+}
+
+impl Default for FileTable {
+    fn default() -> Self {
+        // Biggest first, matching the details table and the question the app
+        // exists to answer.
+        Self {
+            sort: FileSort::Size,
+            ascending: false,
+            filter: None,
+            query: String::new(),
+            size_floor: SizeFloor::Any,
+            age: AgeFilter::Any,
+            temp_only: false,
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl FileTable {
+    /// Whether anything narrows the list beyond sorting.
+    fn narrowed(&self) -> bool {
+        !self.query.is_empty()
+            || self.filter.is_some()
+            || self.size_floor != SizeFloor::Any
+            || self.age != AgeFilter::Any
+            || self.temp_only
+    }
 }
 
 /// Folders view: which of the two scan-wide folder lists is showing.
@@ -480,37 +628,6 @@ impl FileFilter {
         match self {
             FileFilter::Category(category) => Category::of_name(name) == *category,
             FileFilter::Extension(extension) => extension_of(name) == *extension,
-        }
-    }
-}
-
-/// Files view: which of the scan's files are listed, and in what order.
-///
-/// The table holds indices into [`ScanIndex::files`] rather than copies: the
-/// list can be twenty thousand rows, and re-sorting offsets is cheap enough to
-/// do on every header click.
-struct FileTable {
-    sort: FileSort,
-    ascending: bool,
-    /// A kind or an extension picked in the Types view, or `None` for the whole
-    /// scan.
-    filter: Option<FileFilter>,
-    /// What was typed into the search box, lower-cased once so a frame never
-    /// folds every path again.
-    query: String,
-    rows: Vec<usize>,
-}
-
-impl Default for FileTable {
-    fn default() -> Self {
-        // Biggest first, matching the details table and the question the app
-        // exists to answer.
-        Self {
-            sort: FileSort::Size,
-            ascending: false,
-            filter: None,
-            query: String::new(),
-            rows: Vec::new(),
         }
     }
 }
@@ -717,6 +834,14 @@ pub struct DiskApp {
     /// The search box has the keyboard: every typed character narrows the list
     /// instead of reaching the app's shortcuts.
     search_editing: bool,
+    /// Folder patterns left out of every walk, in the order they were added.
+    exclusions: Vec<String>,
+    /// The exclusions card is open over the window.
+    exclude_open: bool,
+    /// Text in the card's add field.
+    exclude_input: String,
+    /// Where the exclusion list is scrolled to.
+    exclude_scroll: ScrollHandle,
     /// Files view: where the table is scrolled to.
     file_scroll: UniformListScrollHandle,
     /// Folders view: the ranked list or the empty folders.
@@ -872,6 +997,10 @@ impl DiskApp {
             file_selected: None,
             file_clicked: None,
             search_editing: false,
+            exclusions: load_exclusions(),
+            exclude_open: false,
+            exclude_input: String::new(),
+            exclude_scroll: ScrollHandle::new(),
             file_scroll: UniformListScrollHandle::new(),
             folders_mode: FolderMode::Largest,
             folder_selected: None,
@@ -1508,6 +1637,99 @@ impl DiskApp {
         cx.notify();
     }
 
+    /// Open the small card that holds the folder exclusions.
+    fn open_exclusions(&mut self, cx: &mut Context<Self>) {
+        self.search_editing = false;
+        self.exclude_input.clear();
+        self.exclude_open = true;
+        cx.notify();
+    }
+
+    /// Close the exclusions card, keeping what was typed in it out of the list.
+    fn close_exclusions(&mut self, cx: &mut Context<Self>) {
+        if !self.exclude_open {
+            return;
+        }
+        save_exclusions(&self.exclusions);
+        self.exclude_open = false;
+        self.exclude_input.clear();
+        cx.notify();
+    }
+
+    /// Put the field's text on the exclusion list.
+    fn add_exclusion(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.exclude_input.trim().to_string();
+        if pattern.is_empty() {
+            return;
+        }
+        let duplicate = self
+            .exclusions
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&pattern));
+        if !duplicate {
+            self.exclusions.push(pattern);
+            save_exclusions(&self.exclusions);
+            self.note = Some("Folder exclusions apply to the next scan.".to_string());
+        }
+        self.exclude_input.clear();
+        cx.notify();
+    }
+
+    fn remove_exclusion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.exclusions.len() {
+            return;
+        }
+        self.exclusions.remove(index);
+        save_exclusions(&self.exclusions);
+        self.note = Some("Folder exclusions apply to the next scan.".to_string());
+        cx.notify();
+    }
+
+    /// Close the card and walk the open folder again with the new list.
+    fn apply_exclusions(&mut self, cx: &mut Context<Self>) {
+        save_exclusions(&self.exclusions);
+        self.exclude_open = false;
+        self.exclude_input.clear();
+        self.rescan_focus(cx);
+    }
+
+    /// One keystroke while the exclusions card is open. Everything is swallowed
+    /// so a typed `1` does not switch views and a typed `/` does not open the
+    /// search box behind the card.
+    fn exclude_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if !self.exclude_open {
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_exclusions(cx),
+            "enter" => self.add_exclusion(cx),
+            "backspace" => {
+                if self.exclude_input.pop().is_some() {
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if !self.exclude_input.is_empty() {
+                    self.exclude_input.clear();
+                    cx.notify();
+                }
+            }
+            _ => {
+                let modifiers = event.keystroke.modifiers;
+                if modifiers.control || modifiers.alt || modifiers.platform {
+                    return true;
+                }
+                if let Some(text) = &event.keystroke.key_char {
+                    if text.chars().any(|ch| !ch.is_control()) {
+                        self.exclude_input.push_str(text);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn start_scan(&mut self, root: String, cx: &mut Context<Self>) {
         self.scan_into(root, false, cx)
     }
@@ -1644,10 +1866,19 @@ impl DiskApp {
         // snapshot and the Arc tree are built there too.
         let walk_root = target.clone();
         let snapshot_dir = snapshot_dir();
+        let options = ScanOptions {
+            excludes: Excludes::new(self.exclusions.clone()),
+        };
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn(async move {
                 let started = Instant::now();
-                match scan_pausable_indexed(Path::new(&walk_root), &cancel, &pause, &counters) {
+                match scan_pausable_indexed_with_options(
+                    Path::new(&walk_root),
+                    &cancel,
+                    &pause,
+                    &counters,
+                    &options,
+                ) {
                     Ok((raw, index)) => {
                         let total = raw.size;
                         let elapsed = started.elapsed().as_secs_f64();
@@ -1979,6 +2210,7 @@ impl DiskApp {
             big,
             buckets: index.buckets.clone(),
             ages: index.ages,
+            sizes: index.sizes,
             dirs,
             empty,
             exts: index.exts.clone(),
@@ -2007,7 +2239,7 @@ impl DiskApp {
     }
 
     /// Thickness of the Insights page scrollbar.
-    const INSIGHTS_BAR: f32 = 5.0;
+    const INSIGHTS_BAR: f32 = 9.0;
 
     fn insights_bar(&self) -> Option<(f32, f32)> {
         let hidden = f32::from(self.insights_scroll.max_offset().height);
@@ -2065,6 +2297,23 @@ impl DiskApp {
         }
     }
 
+    /// Move the Insights page by `delta` pixels; positive scrolls down. The
+    /// offset is clamped, so a caller can pass a large number to mean "to the
+    /// end".
+    fn scroll_insights_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let hidden = f32::from(self.insights_scroll.max_offset().height);
+        if hidden <= 0.0 || delta == 0.0 {
+            return;
+        }
+        let current = f32::from(self.insights_scroll.offset().y);
+        let next = (current - delta).clamp(-hidden, 0.0);
+        if next != current {
+            let offset = self.insights_scroll.offset();
+            self.insights_scroll.set_offset(point(offset.x, px(next)));
+        }
+        cx.notify();
+    }
+
     // -------------------------------------------------------- files and types
 
     /// Put the Files view's row order back in sync with its sort and filter.
@@ -2076,6 +2325,10 @@ impl DiskApp {
         };
         let filter = self.files.filter.clone();
         let query = self.files.query.clone();
+        let floor = self.files.size_floor;
+        let age = self.files.age;
+        let temp_only = self.files.temp_only;
+        let now = unix_now();
         let mut rows: Vec<usize> = index
             .files
             .iter()
@@ -2085,6 +2338,9 @@ impl DiskApp {
                     .as_ref()
                     .is_none_or(|filter| filter.matches(&hit.path))
                     && matches_query(&hit.path, &query)
+                    && floor.admits(hit.size)
+                    && age.admits(hit.modified, now)
+                    && (!temp_only || is_temporary_path(&hit.path))
             })
             .map(|(offset, _)| offset)
             .collect();
@@ -2135,6 +2391,45 @@ impl DiskApp {
             save_view(self.view);
         }
         cx.notify();
+    }
+
+    /// Step the Files view through its minimum-size choices.
+    fn cycle_size_filter(&mut self, cx: &mut Context<Self>) {
+        self.files.size_floor = self.files.size_floor.next();
+        self.files_dirty = true;
+        cx.notify();
+    }
+
+    /// Step the Files view through its last-write age choices.
+    fn cycle_age_filter(&mut self, cx: &mut Context<Self>) {
+        self.files.age = self.files.age.next();
+        self.files_dirty = true;
+        cx.notify();
+    }
+
+    /// Narrow the Files view to temporary files and cache folders.
+    fn toggle_temp_filter(&mut self, cx: &mut Context<Self>) {
+        self.files.temp_only = !self.files.temp_only;
+        self.files_dirty = true;
+        cx.notify();
+    }
+
+    /// The active Files filters, for the title line.
+    fn file_filter_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(filter) = &self.files.filter {
+            parts.push(filter.label());
+        }
+        if self.files.size_floor != SizeFloor::Any {
+            parts.push(self.files.size_floor.label().to_string());
+        }
+        if self.files.age != AgeFilter::Any {
+            parts.push(self.files.age.label().to_string());
+        }
+        if self.files.temp_only {
+            parts.push("Temporary files".to_string());
+        }
+        parts.join(" · ")
     }
 
     /// Start typing in the Files search box. The query is kept when the box is
@@ -2640,6 +2935,8 @@ impl DiskApp {
         let shown = self.files.rows.len();
         let filter = self.files.filter.clone();
         let query = self.files.query.clone();
+        let narrowed = self.files.narrowed();
+        let filters = self.file_filter_summary();
         let selected = self.selected_file();
         let scroll = self.file_scroll.clone();
         let total_bytes = self
@@ -2659,7 +2956,7 @@ impl DiskApp {
             .unwrap_or(0);
         // A narrowed list carries its own bytes; only the unfiltered list can
         // quote the scan's total without lying about what is on screen.
-        let shown_bytes = if query.is_empty() && filter.is_none() {
+        let shown_bytes = if !narrowed {
             total_bytes
         } else {
             self.index
@@ -2726,32 +3023,37 @@ impl DiskApp {
             dupes_count
         } else if !query.is_empty() {
             format!(
-                "{} of {} listed files match “{}” · {}",
+                "{} of {} listed files match “{}”{} · {}",
                 theme::format_count(shown as u64),
                 theme::format_count(listed_files as u64),
                 query,
+                if filters.is_empty() { "" } else { " with filters" },
                 theme::format_bytes(shown_bytes)
             )
+        } else if narrowed {
+            format!(
+                "{} files · {}{}",
+                theme::format_count(shown as u64),
+                theme::format_bytes(shown_bytes),
+                if filters.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {filters}")
+                }
+            )
+        } else if shown as u64 >= total_files {
+            format!(
+                "{} files · {}",
+                theme::format_count(total_files),
+                theme::format_bytes(total_bytes)
+            )
         } else {
-            match &filter {
-                Some(filter) => format!(
-                    "{} {} files · {}",
-                    theme::format_count(shown as u64),
-                    filter.label().to_lowercase(),
-                    theme::format_bytes(shown_bytes)
-                ),
-                None if shown as u64 >= total_files => format!(
-                    "{} files · {}",
-                    theme::format_count(total_files),
-                    theme::format_bytes(total_bytes)
-                ),
-                None => format!(
-                    "Biggest {} of {} files · {}",
-                    theme::format_count(shown as u64),
-                    theme::format_count(total_files),
-                    theme::format_bytes(total_bytes)
-                ),
-            }
+            format!(
+                "Biggest {} of {} files · {}",
+                theme::format_count(shown as u64),
+                theme::format_count(total_files),
+                theme::format_bytes(total_bytes)
+            )
         };
 
         let mut title = div()
@@ -2840,6 +3142,11 @@ impl DiskApp {
             }));
         }
 
+        let size_label = self.files.size_floor.label().to_string();
+        let size_active = self.files.size_floor != SizeFloor::Any;
+        let age_label = self.files.age.label().to_string();
+        let age_active = self.files.age != AgeFilter::Any;
+        let temp_active = self.files.temp_only;
         let mut actions = div()
             .flex()
             .items_center()
@@ -2850,7 +3157,23 @@ impl DiskApp {
             .border_b_1()
             .border_color(theme::hairline());
         if !dupes_mode {
-            actions = actions.child(self.files_search_box(cx));
+            actions = actions
+                .child(self.files_search_box(cx))
+                .child(
+                    self.file_filter_chip(size_label, size_active, cx, |this, cx| {
+                        this.cycle_size_filter(cx)
+                    }),
+                )
+                .child(
+                    self.file_filter_chip(age_label, age_active, cx, |this, cx| {
+                        this.cycle_age_filter(cx)
+                    }),
+                )
+                .child(
+                    self.file_filter_chip("Temp".to_string(), temp_active, cx, |this, cx| {
+                        this.toggle_temp_filter(cx)
+                    }),
+                );
         }
         match &selected {
             Some(hit) => {
@@ -2908,8 +3231,8 @@ impl DiskApp {
                 .text_color(theme::text_dim())
                 .child(if !query.is_empty() {
                     "No file name or folder matches the search."
-                } else if filter.is_some() {
-                    "No files of this kind in the scan."
+                } else if narrowed {
+                    "No files match the filters."
                 } else {
                     "The scan did not find any files."
                 })
@@ -2932,6 +3255,8 @@ impl DiskApp {
 
         let footer_left = if dupes_mode {
             "Only files of 1 MB and up are compared, by their bytes, not their names."
+        } else if narrowed {
+            "Filters narrow the indexed file list; double-click a row to open its folder."
         } else {
             "Double-click a row to open its folder. Files are matched by name."
         };
@@ -4250,6 +4575,9 @@ impl DiskApp {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            // The bar is drawn over this container, so the cards stop short of
+            // it instead of sliding underneath.
+            .pr(px(Self::INSIGHTS_BAR + 6.0))
             .track_scroll(&self.insights_scroll)
             .overflow_y_scroll();
 
@@ -4342,11 +4670,14 @@ impl DiskApp {
                 .child(changes_card),
         );
 
+        page = page.child(self.size_card(&index));
         page = page.child(self.old_files_card(old, cx));
         page = page.child(self.history_card(&tree));
 
         let mut page_wrap = div()
             .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -4375,8 +4706,8 @@ impl DiskApp {
                             .w_full()
                             .h(px(thumb))
                             .rounded_full()
-                            .bg(theme::text_faint())
-                            .hover(|style| style.bg(theme::text_dim()))
+                            .bg(theme::text_dim())
+                            .hover(|style| style.bg(theme::text()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -4385,6 +4716,11 @@ impl DiskApp {
                             ),
                     ),
             );
+        } else if f32::from(self.insights_scroll.bounds().size.height) <= 1.0 {
+            // The bar needs the page's height, which only exists after the
+            // first paint. Ask for one more frame so the bar is there on a
+            // window that has otherwise gone idle.
+            cx.notify();
         }
 
         div()
@@ -4558,6 +4894,135 @@ impl DiskApp {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
                     .child(theme::format_bytes(band.bytes)),
+            )
+    }
+
+    /// The file-size distribution: whether the volume is made of many small
+    /// files or a few huge ones.
+    fn size_card(&self, index: &ScanIndex) -> Div {
+        let total = index.sizes.total();
+        let max = index
+            .sizes
+            .iter()
+            .map(|(_, bucket)| bucket.bytes)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let mut rows = div().flex().flex_col().flex_shrink_0();
+        for (slot, bucket) in index.sizes.iter() {
+            rows = rows.child(self.size_row(
+                SIZE_LABELS[slot.min(SIZE_LABELS.len() - 1)],
+                bucket,
+                total,
+                max,
+            ));
+        }
+        if total.files == 0 {
+            rows = rows.child(empty_line("The scan did not count any files."));
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(self.insight_header(
+                "File sizes",
+                format!(
+                    "{} files · {} across {} size classes",
+                    theme::format_count(total.files),
+                    theme::format_bytes(total.bytes),
+                    SIZE_LABELS.len()
+                ),
+            ))
+            .child(rows)
+    }
+
+    /// One bar of the file-size distribution.
+    fn size_row(
+        &self,
+        label: &str,
+        bucket: disk_scan::Bucket,
+        total: disk_scan::Bucket,
+        max: u64,
+    ) -> Div {
+        let share = if total.bytes > 0 {
+            bucket.bytes as f64 / total.bytes as f64
+        } else {
+            0.0
+        };
+        let ratio = (bucket.bytes as f64 / max.max(1) as f64) as f32;
+        div()
+            .h(px(28.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .w(px(112.0))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(theme::track())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(theme::accent())
+                                    .w(relative(ratio.clamp(0.002, 1.0))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(42.0))
+                            .flex_shrink_0()
+                            .text_right()
+                            .text_size(px(9.5))
+                            .text_color(theme::text_faint())
+                            .child(theme::format_percent(share)),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(72.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(theme::format_bytes(bucket.bytes)),
+            )
+            .child(
+                div()
+                    .w(px(84.0))
+                    .flex_shrink_0()
+                    .truncate()
+                    .whitespace_nowrap()
+                    .text_right()
+                    .text_size(px(9.5))
+                    .text_color(theme::text_faint())
+                    .child(count_label(bucket.files as usize, "file", "files")),
             )
     }
 
@@ -6083,6 +6548,39 @@ impl DiskApp {
         bar.child(self.theme_button(cx))
     }
 
+    /// The status-bar way into the exclusion list. The count is part of the
+    /// label so an active list is visible without opening the card.
+    fn exclusions_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let count = self.exclusions.len();
+        let label = if count == 0 {
+            "⊘ Exclusions".to_string()
+        } else {
+            format!("⊘ {count} excluded")
+        };
+        div()
+            .id("exclusions-toggle")
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .text_size(px(10.5))
+            .cursor_pointer()
+            .bg(if count > 0 {
+                theme::accent_soft()
+            } else {
+                theme::surface()
+            })
+            .border_1()
+            .border_color(theme::hairline())
+            .text_color(if count > 0 {
+                theme::accent()
+            } else {
+                theme::text_faint()
+            })
+            .hover(|style| style.bg(theme::surface_alt()).text_color(theme::text()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_exclusions(cx)))
+            .child(label)
+    }
+
     /// The Rescan button says what it will actually do: refresh the folder in
     /// the focus card once you have zoomed in, otherwise re-walk the volume.
     fn rescan_label(&self) -> &'static str {
@@ -6248,6 +6746,39 @@ impl DiskApp {
             .cursor_pointer()
             .hover(|style| style.bg(theme::surface_alt()).text_color(theme::text()))
             .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+    }
+
+    /// A small chip in the Files toolbar that cycles or toggles one filter.
+    fn file_filter_chip(
+        &self,
+        label: String,
+        active: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut DiskApp, &mut Context<DiskApp>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(SharedString::from(format!("file-filter-{label}")))
+            .flex()
+            .items_center()
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .bg(if active {
+                theme::accent_soft()
+            } else {
+                theme::surface_alt()
+            })
+            .text_size(px(10.5))
+            .text_color(if active {
+                theme::text()
+            } else {
+                theme::text_dim()
+            })
+            .hover(|style| style.bg(theme::surface_alt()).text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .child(label)
     }
 
     /// Same shape as `action_button` but tinted for a destructive action.
@@ -7082,11 +7613,43 @@ impl DiskApp {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // The exclusions card is modal: its field takes every keystroke.
+        if self.exclude_key(event, cx) {
+            return;
+        }
         // The Files search box takes the keyboard while it is open: a typed
         // "1" narrows the list instead of switching views.
         if self.search_key(event) {
             cx.notify();
             return;
+        }
+        // The Insights page is taller than the window, so the page keys scroll
+        // it while that view is open. They have no other job here.
+        if self.view == View::Insights {
+            let page = f32::from(self.insights_scroll.bounds().size.height).max(160.0);
+            match event.keystroke.key.as_str() {
+                "pagedown" => {
+                    self.scroll_insights_by(page * 0.9, cx);
+                    return;
+                }
+                "pageup" => {
+                    self.scroll_insights_by(-page * 0.9, cx);
+                    return;
+                }
+                "home" => {
+                    self.scroll_insights_by(f32::MAX / 4.0, cx);
+                    return;
+                }
+                "end" => {
+                    self.scroll_insights_by(-(f32::MAX / 4.0), cx);
+                    return;
+                }
+                "arrowdown" | "arrowright" => {
+                    self.scroll_insights_by(48.0, cx);
+                    return;
+                }
+                _ => {}
+            }
         }
         match event.keystroke.key.as_str() {
             "escape" => {
@@ -7935,6 +8498,179 @@ impl DiskApp {
             .into_any_element()
     }
 
+    /// The exclusion editor, over a scrim that dims the window.
+    fn exclusions_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div()
+            .id("exclusions-list")
+            .flex()
+            .flex_col()
+            .track_scroll(&self.exclude_scroll)
+            .max_h(px(210.0))
+            .overflow_y_scroll()
+            .rounded(px(8.0))
+            .bg(theme::surface_alt())
+            .border_1()
+            .border_color(theme::hairline());
+        if self.exclusions.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .text_size(px(10.5))
+                    .text_color(theme::text_faint())
+                    .child("Nothing excluded yet."),
+            );
+        } else {
+            for (index, pattern) in self.exclusions.iter().enumerate() {
+                let shown = pattern.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("exclude-row-{index}")))
+                        .h(px(26.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .px(px(9.0))
+                        .border_b_1()
+                        .border_color(theme::hairline())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .text_color(theme::text_faint())
+                                .child("⊘"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .child(shown),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("exclude-remove-{index}")))
+                                .flex_shrink_0()
+                                .px(px(4.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(theme::text_faint())
+                                .hover(|style| {
+                                    style.bg(theme::surface()).text_color(theme::danger())
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_exclusion(index, cx);
+                                }))
+                                .child("✕"),
+                        ),
+                );
+            }
+        }
+
+        let empty_input = self.exclude_input.is_empty();
+        let input_text = if empty_input {
+            "Folder name, wildcard or path…".to_string()
+        } else {
+            format!("{}|", self.exclude_input)
+        };
+        let can_add = !empty_input;
+        let input = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .bg(theme::surface_alt())
+            .border_1()
+            .border_color(theme::accent())
+            .text_size(px(11.0))
+            .text_color(if empty_input {
+                theme::text_faint()
+            } else {
+                theme::text()
+            })
+            .child(input_text);
+
+        let card = div()
+            .id("exclusions-card")
+            .w(px(520.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(18.0))
+            .rounded(px(12.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            // A press inside the card must not reach the scrim behind it.
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Excluded folders"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_dim())
+                    .child(
+                        "Folders matching these patterns are left out of the scan. A name matches any folder with that name, * and ? are wildcards, a path with separators matches the end of a folder's path, and an absolute path matches that folder.",
+                    ),
+            )
+            .child(list)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(input)
+                    .child(self.ghost_button("Add", can_add, cx, |this, cx| {
+                        this.add_exclusion(cx)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme::text_faint())
+                    .child("Examples: node_modules · .git · cache* · C:\\Windows\\WinSxS"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(self.update_button("Close", false, cx, |this, cx| {
+                        this.close_exclusions(cx)
+                    }))
+                    .child(self.update_button("Rescan now", true, cx, |this, cx| {
+                        this.apply_exclusions(cx)
+                    })),
+            );
+
+        let (width, height) = self.viewport;
+        div()
+            .id("exclusions-scrim")
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w(px(width))
+            .h(px(height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::scrim())
+            .on_click(cx.listener(|this, _, _, cx| this.close_exclusions(cx)))
+            .child(card)
+            .into_any_element()
+    }
+
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         // The card over the chart already carries the live counters, the path
         // being walked and the Stop button, so the bar states the phase and the
@@ -7981,6 +8717,7 @@ impl DiskApp {
                     .items_center()
                     .gap(px(10.0))
                     .child(div().truncate().child(right))
+                    .child(self.exclusions_button(cx))
                     .child(self.version_chip(cx)),
             )
     }
@@ -8057,6 +8794,9 @@ impl DiskApp {
             }
         }
 
+        if self.exclude_open {
+            layers.push(self.exclusions_card(cx));
+        }
 
         if self.update_open {
             layers.push(self.update_card(cx));
@@ -8257,6 +8997,55 @@ fn extension_of(name: &str) -> String {
 /// rather than once per row on every rebuild.
 fn matches_query(path: &str, query: &str) -> bool {
     query.is_empty() || path.to_lowercase().contains(query)
+}
+
+/// Seconds since the Unix epoch, for the age filters.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Extensions that almost always mean a temporary or partial file.
+const TEMP_EXTENSIONS: [&str; 9] = [
+    "tmp",
+    "temp",
+    "swp",
+    "swo",
+    "part",
+    "crdownload",
+    "download",
+    "partial",
+    "~",
+];
+
+/// Whether a path looks like a temporary file or lives in a temporary cache
+/// folder. Extension-based, so it works the same on every platform.
+fn is_temporary_path(path: &str) -> bool {
+    let name = file_name(path);
+    if name.starts_with("~$") {
+        // Office lock and recovery files.
+        return true;
+    }
+    if TEMP_EXTENSIONS.contains(&extension_of(name).as_str()) {
+        return true;
+    }
+    path.split(['\\', '/']).any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "tmp"
+                | "temp"
+                | "cache"
+                | "caches"
+                | ".cache"
+                | ".caches"
+                | "temporary items"
+                | "temporary internet files"
+                | ".trash"
+                | "$recycle.bin"
+        )
+    })
 }
 
 /// The file name inside a scanned path.
@@ -8655,6 +9444,18 @@ fn report_data(
         .map(|band| (band.label.to_string(), band.bytes, band.files))
         .collect();
 
+    let sizes: Vec<(String, u64, u64)> = index
+        .sizes
+        .iter()
+        .map(|(slot, bucket)| {
+            (
+                SIZE_LABELS[slot.min(SIZE_LABELS.len() - 1)].to_string(),
+                bucket.bytes,
+                bucket.files,
+            )
+        })
+        .collect();
+
     let changes = changes.map(|report| ReportChanges {
         at: report.at,
         rows: report
@@ -8680,6 +9481,7 @@ fn report_data(
         kinds,
         exts,
         bands,
+        sizes,
         folders: top_folders(tree, 60),
         largest: index.files.iter().take(100).cloned().collect(),
         oldest: old.rows.clone(),
@@ -8858,6 +9660,18 @@ fn render_report(data: &ReportData) -> String {
 
     html.push_str("<h2>By last write</h2>\n<table><tr><th>Age</th><th class=\"num\">Size</th><th class=\"num\">Files</th><th class=\"num\">Share</th></tr>\n");
     for (label, bytes, files) in &data.bands {
+        let share = format!("{:.1}%", *bytes as f64 * 100.0 / total as f64);
+        html.push_str(&report_row(&[
+            label.clone(),
+            theme::format_bytes(*bytes),
+            theme::format_count(*files),
+            share,
+        ]));
+    }
+    html.push_str("</table>\n");
+
+    html.push_str("<h2>By file size</h2>\n<table><tr><th>Size class</th><th class=\"num\">Size</th><th class=\"num\">Files</th><th class=\"num\">Share</th></tr>\n");
+    for (label, bytes, files) in &data.sizes {
         let share = format!("{:.1}%", *bytes as f64 * 100.0 / total as f64);
         html.push_str(&report_row(&[
             label.clone(),
@@ -9601,6 +10415,38 @@ fn save_last_root(root: &str) {
     let _ = std::fs::write(path, root);
 }
 
+/// Where the folder patterns left out of a walk are kept.
+fn exclusions_path() -> Option<std::path::PathBuf> {
+    Some(config_dir()?.join("exclusions.txt"))
+}
+
+/// The saved exclusion patterns, comments and blank lines dropped.
+fn load_exclusions() -> Vec<String> {
+    let Some(path) = exclusions_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+fn save_exclusions(patterns: &[String]) {
+    let Some(path) = exclusions_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut text = patterns.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let _ = std::fs::write(path, text);
+}
+
 /// Cache key for a scanned root: Windows paths are case-insensitive, so they
 /// are folded; a POSIX path is kept as written, minus a trailing slash.
 #[cfg(windows)]
@@ -10338,6 +11184,51 @@ mod tests {
     }
 
     #[test]
+    fn size_floors_admit_their_minimum_and_nothing_smaller() {
+        assert!(SizeFloor::Any.admits(0));
+        assert!(SizeFloor::OneMb.admits(1024 * 1024));
+        assert!(!SizeFloor::OneMb.admits(1024 * 1024 - 1));
+        assert!(SizeFloor::TenMb.admits(10 * 1024 * 1024));
+        assert!(SizeFloor::HundredMb.admits(100 * 1024 * 1024));
+        assert!(SizeFloor::OneGb.admits(1024 * 1024 * 1024));
+        assert!(!SizeFloor::OneGb.admits(1024 * 1024 * 1024 - 1));
+        // Every press of the chip moves on and wraps back to "any".
+        assert_eq!(SizeFloor::Any.next(), SizeFloor::OneMb);
+        assert_eq!(SizeFloor::OneGb.next(), SizeFloor::Any);
+    }
+
+    #[test]
+    fn age_filters_read_the_modified_time() {
+        let now = 1_800_000_000;
+        const DAY: i64 = 24 * 60 * 60;
+        assert!(AgeFilter::Any.admits(-1, now), "unknown dates stay visible");
+        assert!(AgeFilter::Week.admits(now - 3 * DAY, now));
+        assert!(!AgeFilter::Week.admits(now - 8 * DAY, now));
+        assert!(AgeFilter::Month.admits(now - 20 * DAY, now));
+        assert!(AgeFilter::Year.admits(now - 200 * DAY, now));
+        assert!(!AgeFilter::Year.admits(now - 400 * DAY, now));
+        assert!(AgeFilter::OlderYear.admits(now - 400 * DAY, now));
+        assert!(!AgeFilter::OlderYear.admits(now - 200 * DAY, now));
+        assert!(AgeFilter::OlderThree.admits(now - 4 * 365 * DAY, now));
+        assert!(!AgeFilter::OlderThree.admits(now - 2 * 365 * DAY, now));
+        assert!(!AgeFilter::OlderYear.admits(-1, now), "no date, no age match");
+        assert_eq!(AgeFilter::OlderThree.next(), AgeFilter::Any);
+    }
+
+    #[test]
+    fn temporary_files_are_recognised_by_extension_and_folder() {
+        assert!(is_temporary_path(r"C:\Users\me\AppData\Local\Temp\abc.tmp"));
+        assert!(is_temporary_path(r"C:\Data\partialfile.temp"));
+        assert!(is_temporary_path(r"C:\x\download.crdownload"));
+        assert!(is_temporary_path(r"C:\x\~$Report.docx"));
+        assert!(is_temporary_path(r"C:\Users\me\AppData\Local\Google\Chrome\Cache\data_0"));
+        assert!(is_temporary_path("/home/me/.cache/thumbnails/x"));
+        assert!(is_temporary_path(r"D:\$Recycle.Bin\S-1-5-21"));
+        assert!(!is_temporary_path(r"C:\Users\me\Videos\holiday.mp4"));
+        assert!(!is_temporary_path(r"C:\Program Files\App\app.exe"));
+    }
+
+    #[test]
     fn writes_a_folder_csv_with_a_header_and_one_row_per_folder() {
         let dir = std::env::temp_dir().join(format!(
             "disk-scanner-folder-csv-{}",
@@ -10573,6 +11464,7 @@ mod tests {
             }],
             buckets,
             ages,
+            sizes: disk_scan::SizeHist::default(),
             dirs: vec![disk_scan::DirHit {
                 path: "C:\\Users".to_string(),
                 size: 10,
@@ -10614,6 +11506,7 @@ mod tests {
         assert!(html.contains("By kind of file"));
         assert!(html.contains("By file extension"));
         assert!(html.contains(".txt"));
+        assert!(html.contains("By file size"));
         assert!(html.contains("By last write"));
         assert!(html.contains("Largest files"));
         assert!(!html.contains("<evil>"), "names must be escaped in the report");

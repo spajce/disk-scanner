@@ -521,6 +521,96 @@ fn current_year() -> i32 {
     year_of(seconds)
 }
 
+/// Size classes of the file-size distribution.
+///
+/// The classes are wide enough that a volume's shape reads at a glance: a
+/// million tiny files fill the first bars, a video library fills the last.
+pub const SIZE_SLOTS: usize = 8;
+
+pub const SIZE_LABELS: [&str; SIZE_SLOTS] = [
+    "Under 1 KB",
+    "1–10 KB",
+    "10–100 KB",
+    "100 KB–1 MB",
+    "1–10 MB",
+    "10–100 MB",
+    "100 MB–1 GB",
+    "1 GB and up",
+];
+
+/// Bytes and files per size class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SizeHist {
+    slots: [Bucket; SIZE_SLOTS],
+}
+
+impl SizeHist {
+    /// Count one file. The walker calls this for every file it keeps, so the
+    /// distribution covers the same files as the category and age totals.
+    pub fn add(&mut self, size: u64) {
+        let slot = &mut self.slots[size_slot(size)];
+        slot.bytes = slot.bytes.saturating_add(size);
+        slot.files = slot.files.saturating_add(1);
+    }
+
+    pub fn merge(&mut self, other: &SizeHist) {
+        for (slot, add) in self.slots.iter_mut().zip(&other.slots) {
+            slot.bytes = slot.bytes.saturating_add(add.bytes);
+            slot.files = slot.files.saturating_add(add.files);
+        }
+    }
+
+    /// Bytes and files in one class; out-of-range indices clamp to the last.
+    pub fn slot(&self, index: usize) -> Bucket {
+        self.slots[index.min(SIZE_SLOTS - 1)]
+    }
+
+    pub fn total(&self) -> Bucket {
+        self.slots.iter().fold(Bucket::default(), |sum, slot| Bucket {
+            bytes: sum.bytes.saturating_add(slot.bytes),
+            files: sum.files.saturating_add(slot.files),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|slot| slot.files == 0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (usize, Bucket)> + '_ {
+        (0..SIZE_SLOTS).map(|index| (index, self.slots[index]))
+    }
+
+    /// Refill one slot, for the snapshot decoder.
+    pub(crate) fn set_slot(&mut self, index: usize, bucket: Bucket) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = bucket;
+        }
+    }
+}
+
+fn size_slot(size: u64) -> usize {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if size < KB {
+        0
+    } else if size < 10 * KB {
+        1
+    } else if size < 100 * KB {
+        2
+    } else if size < MB {
+        3
+    } else if size < 10 * MB {
+        4
+    } else if size < 100 * MB {
+        5
+    } else if size < GB {
+        6
+    } else {
+        7
+    }
+}
+
 /// One file the index kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHit {
@@ -579,6 +669,8 @@ pub struct ScanIndex {
     /// Extension totals over every counted file, biggest first, at most
     /// [`TOP_EXTS`].
     pub exts: Vec<ExtHit>,
+    /// The scan's files grouped by size class.
+    pub sizes: SizeHist,
 }
 
 impl ScanIndex {
@@ -609,6 +701,7 @@ pub struct FileIndex {
     big_cap: usize,
     buckets: Mutex<Buckets>,
     ages: Mutex<Ages>,
+    sizes: Mutex<SizeHist>,
     /// Extension totals keyed by [`ext_key_bytes`]. A shared map rather than a
     /// per-directory one, so the label is allocated once per extension for the
     /// whole volume instead of once per directory.
@@ -640,6 +733,7 @@ impl FileIndex {
             big_floor: AtomicU64::new(BIG_FLOOR - 1),
             big_cap,
             buckets: Mutex::new(Buckets::default()),
+            sizes: Mutex::new(SizeHist::default()),
             ages: Mutex::new(Ages::new(ages_base)),
             exts: Mutex::new(HashMap::new()),
             ages_base,
@@ -656,6 +750,14 @@ impl FileIndex {
         match self.ages.lock() {
             Ok(mut guard) => guard.merge(ages),
             Err(poisoned) => poisoned.into_inner().merge(ages),
+        }
+    }
+
+    /// Merge one directory's size distribution.
+    pub fn add_sizes(&self, sizes: &SizeHist) {
+        match self.sizes.lock() {
+            Ok(mut guard) => guard.merge(sizes),
+            Err(poisoned) => poisoned.into_inner().merge(sizes),
         }
     }
 
@@ -780,6 +882,10 @@ impl FileIndex {
             .ages
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sizes = self
+            .sizes
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let mut exts: Vec<ExtHit> = self
             .exts
@@ -812,6 +918,7 @@ impl FileIndex {
             dirs: Vec::new(),
             empty: Vec::new(),
             exts,
+            sizes,
         }
     }
 }
@@ -904,6 +1011,43 @@ mod tests {
         assert_eq!(scan.files.len(), 2, "both belong in the largest-file list");
         assert_eq!(scan.big.len(), 1, "only the big one is a duplicate candidate");
         assert!(scan.big[0].path.ends_with("large.bin"));
+    }
+
+    #[test]
+    fn size_classes_follow_the_order_of_magnitude() {
+        let mut sizes = SizeHist::default();
+        for size in [0, 1, 1023, 1024, 10 * 1024 - 1, 10 * 1024, 1024 * 1024,
+                     1024 * 1024 * 1024] {
+            sizes.add(size);
+        }
+        assert_eq!(sizes.slot(0), Bucket { bytes: 1024, files: 3 });
+        assert_eq!(sizes.slot(1), Bucket { bytes: 1024 + 10 * 1024 - 1, files: 2 });
+        assert_eq!(sizes.slot(2), Bucket { bytes: 10 * 1024, files: 1 });
+        assert_eq!(sizes.slot(4), Bucket { bytes: 1024 * 1024, files: 1 });
+        assert_eq!(sizes.slot(7), Bucket { bytes: 1024 * 1024 * 1024, files: 1 });
+        assert_eq!(sizes.total(), Bucket {
+            bytes: 1024 + 1024 + 10 * 1024 - 1 + 10 * 1024 + 1024 * 1024
+                + 1024 * 1024 * 1024,
+            files: 8,
+        });
+    }
+
+    #[test]
+    fn size_classes_merge_across_directories() {
+        let mut left = SizeHist::default();
+        left.add(500);
+        left.add(5000);
+        let mut right = SizeHist::default();
+        right.add(500);
+        left.merge(&right);
+        assert_eq!(left.slot(0), Bucket { bytes: 1000, files: 2 });
+        assert_eq!(left.slot(1), Bucket { bytes: 5000, files: 1 });
+    }
+
+    #[test]
+    fn every_size_class_has_a_label() {
+        assert_eq!(SIZE_LABELS.len(), SIZE_SLOTS);
+        assert!(SIZE_LABELS.iter().all(|label| !label.is_empty()));
     }
 
     #[test]
