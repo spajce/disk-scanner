@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-gpui"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "disk-scan",
  "embed-resource",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "disk-scan"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "rayon",
  "serde",
