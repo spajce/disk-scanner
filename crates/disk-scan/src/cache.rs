@@ -68,12 +68,17 @@ impl ScanMeta {
 }
 
 /// One saved measurement of a root, for the growth line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `elapsed` is how long the walk took, in seconds. A line written before
+/// durations were recorded reads back as `0.0`, which the views show as "not
+/// recorded" rather than pretending the scan was instant.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HistoryPoint {
     pub at: SystemTime,
     pub bytes: u64,
     pub files: u64,
     pub dirs: u64,
+    pub elapsed: f64,
 }
 
 /// A snapshot read back from disk.
@@ -220,12 +225,15 @@ fn history_path_for(path: &Path) -> PathBuf {
 
 fn append_history(dir: &Path, meta: &ScanMeta) -> io::Result<()> {
     let path = history_path_for(&path_for(dir, &meta.root));
+    // The duration is the fifth field. An older reader simply ignores the
+    // extra token, and a line written before it existed reads back as 0.0.
     let line = format!(
-        "{} {} {} {}\n",
+        "{} {} {} {} {:.3}\n",
         millis(meta.scanned_at),
         meta.bytes,
         meta.files,
-        meta.dirs
+        meta.dirs,
+        meta.elapsed.max(0.0)
     );
     let mut text = fs::read_to_string(&path).unwrap_or_default();
     // A save can be repeated for the same instant (a restored snapshot written
@@ -268,11 +276,17 @@ pub fn history(dir: &Path, root: &str) -> Vec<HistoryPoint> {
             let bytes = parts.next()?.parse::<u64>().ok()?;
             let files = parts.next()?.parse::<u64>().ok()?;
             let dirs = parts.next()?.parse::<u64>().ok()?;
+            // Fourth-generation lines have no duration; those read as 0.0.
+            let elapsed = parts
+                .next()
+                .and_then(|token| token.parse::<f64>().ok())
+                .unwrap_or(0.0);
             Some(HistoryPoint {
                 at: from_millis(at),
                 bytes,
                 files,
                 dirs,
+                elapsed: elapsed.max(0.0),
             })
         })
         .collect();
@@ -976,7 +990,27 @@ mod tests {
         assert_eq!(points[0].bytes, 4096);
         assert_eq!(points[1].bytes, 10_000);
         assert_eq!(points[1].files, 7);
+        assert!(
+            (points[1].elapsed - 6.5).abs() < 1e-6,
+            "the duration rides along with the totals"
+        );
         assert!(history(&dir, "D:\\").is_empty(), "another root has no line");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_without_a_duration_still_reads() {
+        // History files written before the fifth field existed must keep
+        // loading: the missing duration is unknown, not zero-time.
+        let dir = temp_dir("history-legacy");
+        let path = history_path_for(&path_for(&dir, "C:\\"));
+        fs::write(&path, "1700000000000 100 2 3\n").unwrap();
+
+        let points = history(&dir, "C:\\");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].bytes, 100);
+        assert_eq!(points[0].elapsed, 0.0);
 
         let _ = fs::remove_dir_all(&dir);
     }

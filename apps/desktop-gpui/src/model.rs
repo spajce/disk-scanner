@@ -142,6 +142,9 @@ pub enum View {
     /// How old the files are, what changed since the baseline scan, and how the
     /// volume has grown.
     Insights,
+    /// How scans are spread across days and hours, and what the current scan is
+    /// made of.
+    Stats,
 }
 
 impl View {
@@ -155,6 +158,7 @@ impl View {
             View::Folders => "Folders",
             View::Types => "Types",
             View::Insights => "Insights",
+            View::Stats => "Stats",
         }
     }
 
@@ -168,6 +172,7 @@ impl View {
             View::Folders => "folders",
             View::Types => "types",
             View::Insights => "insights",
+            View::Stats => "stats",
         }
     }
 
@@ -186,6 +191,7 @@ impl View {
             "folders" | "dirs" | "directories" | "ranking" => Some(View::Folders),
             "types" | "categories" | "kinds" => Some(View::Types),
             "insights" | "ages" | "report" | "reports" => Some(View::Insights),
+            "stats" | "activity" | "usage" => Some(View::Stats),
             _ => None,
         }
     }

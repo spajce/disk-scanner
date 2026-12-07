@@ -7,6 +7,7 @@
 
 mod app;
 mod model;
+mod stats;
 mod sys;
 mod theme;
 mod update;
