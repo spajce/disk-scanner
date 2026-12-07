@@ -17,6 +17,7 @@ use disk_scan::{Category, HistoryPoint, ScanIndex};
 
 use crate::model::Node;
 use crate::sys;
+use crate::theme;
 
 /// How many week columns the activity calendar draws.
 pub const WEEKS: usize = 53;
@@ -54,8 +55,11 @@ pub struct Day {
 #[derive(Clone, Copy, Debug)]
 pub struct Cell {
     pub day: Day,
-    /// 0 for no scans, then 1..=4 as activity approaches the busiest day.
+    /// 0 for no scans, then 1..=4 in doubling buckets.
     pub level: u8,
+    /// False for days before this volume's first saved scan: those were never
+    /// watched, so they are drawn differently from a watched day with no scan.
+    pub measured: bool,
     pub today: bool,
 }
 
@@ -89,11 +93,17 @@ pub struct Stats {
     pub week: Day,
     pub previous_week: Day,
     pub streak: u32,
+    /// First day of the streak still running, when there is one.
+    pub streak_start: Option<i64>,
     pub longest_streak: u32,
+    pub longest_start: Option<i64>,
     pub longest_end: Option<i64>,
     pub busiest: Option<Day>,
+    /// Days in the calendar window that hold at least one scan.
     pub active_days: u32,
-    pub window_days: u32,
+    /// Days in the calendar window this volume has actually been watched, so
+    /// a short history cannot be read as mostly idle days.
+    pub measured_days: u32,
     /// Column-major calendar: one week per column, Sunday first.
     pub weeks: Vec<Vec<Option<Cell>>>,
     pub months: Vec<MonthMark>,
@@ -112,6 +122,20 @@ pub struct Stats {
     pub total_bytes: u64,
     pub total_files: u64,
     pub total_dirs: u64,
+    /// Mean size of one counted file; 0 when the scan counted none.
+    pub average_file_size: u64,
+    /// Readable folders holding nothing at all.
+    pub empty_folders: u32,
+    /// The newest saved scan's day and size, for the performance card.
+    pub last_day: Option<i64>,
+    pub last_bytes: u64,
+    /// Every byte the saved scans have walked, added together.
+    pub data_walked: u64,
+    pub largest_scan: Option<u64>,
+    /// The most recent scan that recorded how long it took.
+    pub last_timed: Option<TimedScan>,
+    pub average_elapsed: Option<f64>,
+    pub timed_scans: u32,
 }
 
 /// Fold the history and the finished scan into the page's numbers.
@@ -136,6 +160,7 @@ pub fn build(
             hour: local.hour.min(23) as usize,
             bytes: point.bytes,
             files: point.files,
+            elapsed: point.elapsed.max(0.0),
         });
         let slot = days.entry(day).or_insert(Day {
             ordinal: day,
@@ -152,10 +177,14 @@ pub fn build(
         .unwrap_or(0);
     let today_weekday = weekday_of(today_ordinal) as i64;
     let activity = activity(&days, today_ordinal);
+    let first_day = days.keys().next().copied();
 
     let start = today_ordinal - (52 * 7 + today_weekday);
-    let window_days = (today_ordinal - start + 1).clamp(0, (WEEKS * 7) as i64) as u32;
-    let max_scans = days.values().map(|day| day.scans).max().unwrap_or(0);
+    // The denominator counts watched days only: a volume scanned for a week
+    // must not read as "3 of 371 days active".
+    let watched_from = first_day.map_or(today_ordinal + 1, |first| first.max(start));
+    let measured_days = (today_ordinal - watched_from + 1)
+        .clamp(0, (WEEKS * 7) as i64) as u32;
 
     let mut weeks = Vec::with_capacity(WEEKS);
     for column in 0..WEEKS {
@@ -172,7 +201,8 @@ pub fn build(
             });
             week.push(Some(Cell {
                 day,
-                level: level(day.scans, max_scans),
+                level: level(day.scans),
+                measured: first_day.is_some_and(|first| ordinal >= first),
                 today: ordinal == today_ordinal,
             }));
         }
@@ -239,16 +269,34 @@ pub fn build(
         .collect();
     let exts = shares(ext_rows, total_index, 7, "Other");
 
+    let timed: Vec<&Measured> = measured
+        .iter()
+        .filter(|point| point.elapsed > 0.0)
+        .collect();
+    let average_elapsed = if timed.is_empty() {
+        None
+    } else {
+        Some(timed.iter().map(|point| point.elapsed).sum::<f64>() / timed.len() as f64)
+    };
+    let last_timed = timed.last().map(|point| TimedScan {
+        day: point.day,
+        bytes: point.bytes,
+        files: point.files,
+        elapsed: point.elapsed,
+    });
+
     let count = measured.len() as u64;
     Stats {
         scans: count,
-        first_day: days.keys().next().copied(),
-        span_days: days
-            .keys()
-            .next()
+        first_day,
+        span_days: first_day
             .map(|first| (today_ordinal - first + 1).max(0) as u32)
             .unwrap_or(0),
-        average_bytes: if count > 0 { scanned_bytes / count } else { 0 },
+        average_bytes: if count > 0 {
+            scanned_bytes / count
+        } else {
+            0
+        },
         today: days.get(&today_ordinal).copied().unwrap_or(Day {
             ordinal: today_ordinal,
             ..Default::default()
@@ -256,14 +304,16 @@ pub fn build(
         week: sum_days(&days, today_ordinal - 6, today_ordinal),
         previous_week: sum_days(&days, today_ordinal - 13, today_ordinal - 7),
         streak: activity.streak,
+        streak_start: activity.streak_start,
         longest_streak: activity.longest,
+        longest_start: activity.longest_start,
         longest_end: activity.longest_end,
         busiest: activity.busiest,
         active_days: days
             .range(start..=today_ordinal)
             .filter(|(_, day)| day.scans > 0)
             .count() as u32,
-        window_days,
+        measured_days,
         weeks,
         months,
         hours,
@@ -277,6 +327,19 @@ pub fn build(
         total_bytes: tree.size,
         total_files: tree.files,
         total_dirs: tree.dirs,
+        average_file_size: if tree.files > 0 {
+            tree.size / tree.files
+        } else {
+            0
+        },
+        empty_folders: index.empty.len() as u32,
+        last_day: measured.last().map(|point| point.day),
+        last_bytes: measured.last().map_or(0, |point| point.bytes),
+        data_walked: scanned_bytes,
+        largest_scan: measured.iter().map(|point| point.bytes).max(),
+        last_timed,
+        average_elapsed,
+        timed_scans: timed.len() as u32,
     }
 }
 
@@ -286,11 +349,23 @@ struct Measured {
     hour: usize,
     bytes: u64,
     files: u64,
+    elapsed: f64,
+}
+
+/// One saved scan that recorded its duration.
+#[derive(Clone, Copy, Debug)]
+pub struct TimedScan {
+    pub day: i64,
+    pub bytes: u64,
+    pub files: u64,
+    pub elapsed: f64,
 }
 
 struct Activity {
     streak: u32,
+    streak_start: Option<i64>,
     longest: u32,
+    longest_start: Option<i64>,
     longest_end: Option<i64>,
     busiest: Option<Day>,
 }
@@ -305,6 +380,7 @@ fn activity(days: &BTreeMap<i64, Day>, today: i64) -> Activity {
     active.sort_unstable();
 
     let mut longest = 0u32;
+    let mut longest_start = None;
     let mut longest_end = None;
     let mut run = 0u32;
     let mut previous: Option<i64> = None;
@@ -316,6 +392,7 @@ fn activity(days: &BTreeMap<i64, Day>, today: i64) -> Activity {
         };
         if run > longest {
             longest = run;
+            longest_start = Some(day - run as i64 + 1);
             longest_end = Some(day);
         }
         previous = Some(day);
@@ -333,6 +410,7 @@ fn activity(days: &BTreeMap<i64, Day>, today: i64) -> Activity {
         streak += 1;
         cursor -= 1;
     }
+    let streak_start = (streak > 0).then_some(cursor + 1);
 
     let busiest = days
         .values()
@@ -346,7 +424,9 @@ fn activity(days: &BTreeMap<i64, Day>, today: i64) -> Activity {
 
     Activity {
         streak,
+        streak_start,
         longest,
+        longest_start,
         longest_end,
         busiest,
     }
@@ -409,19 +489,18 @@ fn shares(
     out
 }
 
-fn level(value: u64, max: u64) -> u8 {
-    if value == 0 {
-        return 0;
-    }
-    let ratio = value as f64 / max.max(1) as f64;
-    if ratio <= 0.25 {
-        1
-    } else if ratio <= 0.5 {
-        2
-    } else if ratio <= 0.75 {
-        3
-    } else {
-        4
+/// Heat level from the number of scans on one day.
+///
+/// Scan days are heavily skewed — most days hold a single walk — so the
+/// buckets double rather than taking a ratio against the busiest day, which
+/// would paint every ordinary day as the coldest shade.
+fn level(scans: u64) -> u8 {
+    match scans {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        4..=7 => 3,
+        _ => 4,
     }
 }
 
@@ -509,6 +588,70 @@ pub fn format_date_weekday(ordinal: i64) -> String {
     )
 }
 
+/// `13–16 Nov 2026` for a streak, `13 Nov 2026` for a single day.
+pub fn format_range(start: i64, end: i64) -> String {
+    if start == end {
+        return format_date(end);
+    }
+    let (sy, sm, sd) = civil_from_days(start);
+    let (ey, em, ed) = civil_from_days(end);
+    if sy == ey && sm == em {
+        format!("{sd}–{ed} {} {ey}", month_abbr(sm))
+    } else if sy == ey {
+        format!("{sd} {} – {ed} {} {ey}", month_abbr(sm), month_abbr(em))
+    } else {
+        format!(
+            "{sd} {} {sy} – {ed} {} {ey}",
+            month_abbr(sm),
+            month_abbr(em)
+        )
+    }
+}
+
+/// A scan duration: `<1 s`, `41 s`, `2 m 41 s`, `1 h 04 m`.
+pub fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "—".to_string();
+    }
+    let total = seconds.round() as u64;
+    if total == 0 {
+        // A measured but tiny walk is not the same as an unrecorded one.
+        return "<1 s".to_string();
+    }
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours} h {minutes:02} m")
+    } else if minutes > 0 {
+        format!("{minutes} m {secs:02} s")
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// A byte rate: `142 MB/s`.
+pub fn format_rate(bytes_per_second: f64) -> String {
+    if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
+        return "—".to_string();
+    }
+    format!(
+        "{}/s",
+        theme::format_bytes(bytes_per_second.round() as u64)
+    )
+}
+
+/// A file rate: `3.1K/s`.
+pub fn format_file_rate(files_per_second: f64) -> String {
+    if !files_per_second.is_finite() || files_per_second <= 0.0 {
+        return "—".to_string();
+    }
+    format!(
+        "{}/s",
+        theme::format_count(files_per_second.round() as u64)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,12 +689,16 @@ mod tests {
         }
         let report = activity(&days, 102);
         assert_eq!(report.streak, 5, "98 through 102 are one run");
+        assert_eq!(report.streak_start, Some(98));
         assert_eq!(report.longest, 5);
+        assert_eq!(report.longest_start, Some(98));
         assert_eq!(report.longest_end, Some(102));
 
         // The day after a run is still covered; two empty days are not.
         assert_eq!(activity(&days, 103).streak, 5);
+        assert_eq!(activity(&days, 103).streak_start, Some(98));
         assert_eq!(activity(&days, 104).streak, 0);
+        assert_eq!(activity(&days, 104).streak_start, None);
     }
 
     #[test]
@@ -591,12 +738,15 @@ mod tests {
     }
 
     #[test]
-    fn the_heat_level_follows_the_busiest_day() {
-        assert_eq!(level(0, 100), 0);
-        assert_eq!(level(10, 100), 1);
-        assert_eq!(level(50, 100), 2);
-        assert_eq!(level(75, 100), 3);
-        assert_eq!(level(100, 100), 4);
+    fn the_heat_level_doubles_with_the_scan_count() {
+        // Fixed buckets keep one busy day from flattening the rest of the
+        // year into a single shade.
+        assert_eq!(level(0), 0);
+        assert_eq!(level(1), 1);
+        assert_eq!(level(3), 2);
+        assert_eq!(level(4), 3);
+        assert_eq!(level(8), 4);
+        assert_eq!(level(40), 4);
     }
 
     #[test]
@@ -657,6 +807,7 @@ mod tests {
             bytes: 100,
             files: 10,
             dirs: 2,
+            elapsed: 12.0,
         }];
         let stats = build(&history, &tree, &index, now, Metric::Scans);
 
@@ -669,5 +820,45 @@ mod tests {
         assert_eq!(stats.exts[0].label, ".mkv");
         assert_eq!(stats.kinds[0].label, "Video");
         assert_eq!(stats.busiest.map(|day| day.scans), Some(1));
+        // Disk-composition facts.
+        assert_eq!(stats.average_file_size, 10);
+        assert_eq!(stats.average_elapsed, Some(12.0));
+        assert_eq!(stats.last_timed.map(|scan| scan.elapsed), Some(12.0));
+        assert_eq!(stats.data_walked, 100);
+        assert_eq!(stats.largest_scan, Some(100));
+        // Today was watched; days before the first saved scan were not.
+        let cells: Vec<Cell> = stats
+            .weeks
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .collect();
+        assert!(cells.iter().any(|cell| cell.today && cell.measured));
+        assert!(
+            cells.iter().any(|cell| !cell.measured),
+            "a day older than the history is unknown, not empty"
+        );
+        assert!(stats.measured_days >= 1);
+    }
+
+    #[test]
+    fn ranges_durations_and_rates_read_like_a_person_wrote_them() {
+        let nov13 = days_from_civil(2026, 11, 13);
+        assert_eq!(format_range(nov13, nov13 + 3), "13–16 Nov 2026");
+        assert_eq!(
+            format_range(nov13, days_from_civil(2026, 12, 2)),
+            "13 Nov – 2 Dec 2026"
+        );
+        assert_eq!(
+            format_range(days_from_civil(2025, 12, 28), days_from_civil(2026, 1, 3)),
+            "28 Dec 2025 – 3 Jan 2026"
+        );
+        assert_eq!(format_duration(41.2), "41 s");
+        assert_eq!(format_duration(161.0), "2 m 41 s");
+        assert_eq!(format_duration(3840.0), "1 h 04 m");
+        assert_eq!(format_duration(0.001), "<1 s", "a measured tiny walk");
+        assert_eq!(format_duration(0.0), "—");
+        assert_eq!(format_rate(142.0 * 1024.0 * 1024.0), "142 MB/s");
     }
 }

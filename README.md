@@ -74,12 +74,14 @@ Building from source — including Intel Macs — is described [below](#building
     actions as the Files view), the biggest added, removed, grown and shrunk folders are one
     click from the details table, and a growth line plots every saved scan. *Export report*
     writes the whole thing to a self-contained HTML file.
-  - **Stats** — the scan activity of this volume: a year calendar of the days it was walked,
-    the hours and weekdays the scans ran, the current and longest streak, and the busiest
-    day. Beside that, the page breaks the current scan into the kinds of file it holds, its
-    biggest folders and extensions, and each volume's free space. The time-of-day chart can
-    plot scans, bytes or files; click a calendar day to read its counts in the status bar.
-    *Refresh* re-reads the volume's saved scan history.
+  - **Stats** — the scan activity of this volume: a year calendar of the days it was walked
+    (days before the history began stay blank rather than reading as idle), the hours and
+    weekdays the scans finished, the current and longest streak with its date range, and the
+    busiest day. Beside that, the page breaks the current scan into the kinds of file it
+    holds, its biggest folders and extensions, how much of the volume's used space the scan
+    covers, and how long the walks took and how fast they read. The time-of-day chart can
+    plot scans, bytes or files; click a calendar day or an hour bar to read its numbers in
+    the status bar. *Refresh* re-reads the volume's saved scan history.
 - **Duplicate finder** — from the Files view, compare the files of 1 MB and up by their
   contents: sizes first, then the start of each file, then the whole file for the survivors
   only. Identical copies are grouped with the space they waste, and the same toolbar reveals

@@ -754,6 +754,13 @@ enum Update {
     Failed(String),
 }
 
+/// The scanned volume's own capacity, for the coverage line on the Stats page.
+struct StatsCoverage {
+    used: u64,
+    free: u64,
+    root: String,
+}
+
 pub struct DiskApp {
     drives: Vec<DriveInfo>,
     tree: Option<Arc<Node>>,
@@ -5512,6 +5519,14 @@ impl DiskApp {
             SystemTime::now(),
             self.stats_metric,
         );
+        // A scan can be rooted at a folder or leave data out through the
+        // exclusion list, so the scanned total is not the disk's usage. The
+        // volume figures let the page say how much it actually covers.
+        let coverage = self.active_drive().map(|drive| StatsCoverage {
+            used: drive.total.saturating_sub(drive.free),
+            free: drive.free,
+            root: drive.root.clone(),
+        });
 
         let mut page = div()
             .id("stats-page")
@@ -5526,7 +5541,7 @@ impl DiskApp {
             .track_scroll(&self.stats_scroll)
             .overflow_y_scroll();
 
-        page = page.child(self.stats_total_card(&stats));
+        page = page.child(self.stats_total_card(&stats, coverage.as_ref()));
         page = page.child(self.stats_glance_row(&stats));
         page = page.child(self.stats_calendar_card(&stats, cx));
         page = page.child(self.stats_hours_card(&stats, cx));
@@ -5534,13 +5549,15 @@ impl DiskApp {
         // Two columns need room for the rankings beside the split. In a
         // narrower window they stack, so neither has to shrink its content.
         let wide = self.viewport.0 >= 1150.0;
+        let scanned = coverage.as_ref().map(|drive| drive.root.clone());
         let mut left = div()
             .flex()
             .flex_shrink_0()
             .flex_col()
             .gap(px(12.0))
             .child(self.stats_weekday_card(&stats))
-            .child(self.stats_volumes_card());
+            .child(self.stats_performance_card(&stats))
+            .child(self.stats_volumes_card(scanned.as_deref()));
         let mut right = div()
             .flex()
             .flex_shrink_0()
@@ -5668,7 +5685,7 @@ impl DiskApp {
     }
 
     /// What this volume holds, split by kind of file.
-    fn stats_total_card(&self, stats: &stats::Stats) -> Div {
+    fn stats_total_card(&self, stats: &stats::Stats, coverage: Option<&StatsCoverage>) -> Div {
         let mut bar = div()
             .flex()
             .h(px(8.0))
@@ -5727,22 +5744,58 @@ impl DiskApp {
             }
         }
 
-        let note = if stats.scans > 0 {
-            format!(
-                "{} files · {} folders · about {} per saved scan",
-                theme::format_count(stats.total_files),
-                theme::format_count(stats.total_dirs),
+        let mut facts = format!(
+            "{} files · {} folders",
+            theme::format_count(stats.total_files),
+            theme::format_count(stats.total_dirs)
+        );
+        if stats.total_files > 0 {
+            facts.push_str(&format!(
+                " · avg file {}",
+                theme::format_bytes(stats.average_file_size)
+            ));
+        }
+        if stats.empty_folders > 0 {
+            facts.push_str(&format!(
+                " · {}",
+                count_label(stats.empty_folders as usize, "empty folder", "empty folders")
+            ));
+        }
+        if stats.scans > 0 {
+            facts.push_str(&format!(
+                " · {} per saved scan",
                 theme::format_bytes(stats.average_bytes)
-            )
-        } else {
-            format!(
-                "{} files · {} folders",
-                theme::format_count(stats.total_files),
-                theme::format_count(stats.total_dirs)
-            )
-        };
+            ));
+        }
+        if let Some(largest) = stats.largest_scan {
+            facts.push_str(&format!(
+                " · largest scan {}",
+                theme::format_bytes(largest)
+            ));
+        }
 
-        div()
+        // How much of what the volume actually holds the scan saw. Exclusions
+        // and a folder-rooted scan both leave bytes out, so coverage is the
+        // honest reading of the total.
+        let coverage_line = coverage.map(|volume| {
+            let share = (stats.total_bytes as f64 / volume.used.max(1) as f64).min(1.0);
+            let mut line = format!(
+                "Covers {} of the {} in use on {} · {} free",
+                theme::format_percent(share),
+                theme::format_bytes(volume.used),
+                volume.root,
+                theme::format_bytes(volume.free)
+            );
+            if !self.exclusions.is_empty() {
+                line.push_str(&format!(
+                    " · {} excluded",
+                    count_label(self.exclusions.len(), "pattern", "patterns")
+                ));
+            }
+            line
+        });
+
+        let mut card = div()
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -5775,32 +5828,60 @@ impl DiskApp {
                         div()
                             .text_size(px(9.5))
                             .text_color(theme::text_dim())
-                            .child(note),
+                            .child(facts),
                     ),
             )
             .child(bar)
-            .child(legend)
+            .child(legend);
+        if let Some(line) = coverage_line {
+            card = card.child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(theme::text_faint())
+                    .child(line),
+            );
+        }
+        card
     }
 
     /// Today, the past week, the streak and the busiest day.
     fn stats_glance_row(&self, stats: &stats::Stats) -> Div {
         let week_note = if stats.previous_week.scans > 0 {
-            let delta = (stats.week.scans as f64 - stats.previous_week.scans as f64)
-                / stats.previous_week.scans as f64;
-            format!("{} vs previous 7 days", signed_percent(delta))
+            format!(
+                "{} vs {} the week before · {}",
+                signed_count(stats.week.scans as i64 - stats.previous_week.scans as i64),
+                stats.previous_week.scans,
+                theme::format_bytes(stats.week.bytes)
+            )
         } else if stats.week.scans > 0 {
-            "no scans the week before".to_string()
+            format!(
+                "none the week before · {}",
+                theme::format_bytes(stats.week.bytes)
+            )
         } else {
             "no scans in the last 7 days".to_string()
         };
-        let longest = match (stats.longest_streak, stats.longest_end) {
-            (0, _) => "no streak yet".to_string(),
-            (count, Some(end)) => format!(
-                "longest {} · until {}",
-                count_label(count as usize, "day", "days"),
-                stats::format_date(end)
-            ),
-            (count, None) => format!("longest {}", count_label(count as usize, "day", "days")),
+        let longest = match (stats.longest_streak, stats.longest_start, stats.longest_end) {
+            (0, _, _) => "no streak yet".to_string(),
+            (count, Some(start), Some(_)) if count == stats.streak => {
+                format!("longest yet · since {}", stats::format_date(start))
+            }
+            (count, Some(start), Some(end)) => {
+                let mut note = format!(
+                    "longest {} · {}",
+                    count_label(count as usize, "day", "days"),
+                    stats::format_range(start, end)
+                );
+                if let Some(current) = stats.streak_start {
+                    note.push_str(&format!(
+                        " · now {} since {}",
+                        count_label(stats.streak as usize, "day", "days"),
+                        stats::format_date(current)
+                    ));
+                }
+                note
+            }
+            (count, _, _) => format!("longest {}", count_label(count as usize, "day", "days")),
         };
         let busiest_value = stats
             .busiest
@@ -5888,12 +5969,14 @@ impl DiskApp {
                     .w(px(cell))
                     .h(px(cell))
                     .rounded(px(2.0))
-                    .bg(if day.level == 0 {
+                    .bg(if !day.measured {
+                        theme::surface_alt()
+                    } else if day.level == 0 {
                         theme::track()
                     } else {
                         theme::accent()
                     });
-                if day.level > 0 {
+                if day.measured && day.level > 0 {
                     block = block
                         .opacity(0.25 + 0.1875 * day.level as f32)
                         .cursor_pointer();
@@ -5901,16 +5984,20 @@ impl DiskApp {
                 if day.today {
                     block = block.border_1().border_color(theme::text());
                 }
-                let note = format!(
-                    "{} · {} · {}",
-                    stats::format_date_weekday(day.day.ordinal),
-                    count_label(day.day.scans as usize, "scan", "scans"),
-                    theme::format_bytes(day.day.bytes)
-                );
-                stack = stack.child(block.on_click(cx.listener(move |this, _, _, cx| {
-                    this.note = Some(note.clone());
-                    cx.notify();
-                })));
+                if day.measured {
+                    let note = format!(
+                        "{} · {} · {}",
+                        stats::format_date_weekday(day.day.ordinal),
+                        count_label(day.day.scans as usize, "scan", "scans"),
+                        theme::format_bytes(day.day.bytes)
+                    );
+                    stack = stack.child(block.on_click(cx.listener(move |this, _, _, cx| {
+                        this.note = Some(note.clone());
+                        cx.notify();
+                    })));
+                } else {
+                    stack = stack.child(block);
+                }
             }
             week_columns = week_columns.child(stack);
         }
@@ -5932,8 +6019,8 @@ impl DiskApp {
         let mut header = self.insight_header(
             "Every day",
             format!(
-                "{} of {} days active",
-                stats.active_days, stats.window_days
+                "{} of {} watched days active · local dates",
+                stats.active_days, stats.measured_days
             ),
         );
         let mut legend = div().flex().items_center().gap(px(3.0));
@@ -5968,6 +6055,13 @@ impl DiskApp {
         );
         header = header.child(legend);
 
+        let mut body = div().px(px(12.0)).py(px(10.0)).child(grid);
+        if stats.scans == 0 {
+            body = body.child(empty_line(
+                "The calendar fills in from this volume's first finished scan.",
+            ));
+        }
+
         div()
             .flex_shrink_0()
             .flex()
@@ -5978,7 +6072,7 @@ impl DiskApp {
             .border_color(theme::hairline())
             .overflow_hidden()
             .child(header)
-            .child(div().px(px(12.0)).py(px(10.0)).child(grid))
+            .child(body)
     }
 
     fn stats_metric_button(
@@ -6021,7 +6115,11 @@ impl DiskApp {
         let mut header = self.insight_header(
             "Time of day",
             match stats.peak_hour {
-                Some(hour) => format!("busiest {:02}:00–{:02}:00", hour, (hour + 1) % 24),
+                Some(hour) => format!(
+                    "scans by finish time · busiest {:02}:00–{:02}:00",
+                    hour,
+                    (hour + 1) % 24
+                ),
                 None => "no saved scans yet".to_string(),
             },
         );
@@ -6037,15 +6135,29 @@ impl DiskApp {
         let mut bars = div().flex().items_end().gap(px(3.0)).h(px(96.0)).w_full();
         for (hour, &value) in stats.hours.iter().enumerate() {
             let ratio = value as f32 / max as f32;
-            bars = bars.child(
-                div()
-                    .flex_1()
-                    .min_w(px(2.0))
-                    .h(px((ratio.max(0.025) * 96.0).max(2.0)))
-                    .rounded_t(px(2.0))
-                    .bg(theme::accent())
-                    .opacity(if stats.peak_hour == Some(hour) { 1.0 } else { 0.45 }),
-            );
+            let mut bar = div()
+                .id(SharedString::from(format!("stats-hour-{hour}")))
+                .flex_1()
+                .min_w(px(2.0))
+                .h(px((ratio.max(0.025) * 96.0).max(2.0)))
+                .rounded_t(px(2.0))
+                .bg(theme::accent())
+                .opacity(if stats.peak_hour == Some(hour) { 1.0 } else { 0.45 });
+            if value > 0 {
+                let amount = match self.stats_metric {
+                    stats::Metric::Scans => count_label(value as usize, "scan", "scans"),
+                    stats::Metric::Bytes => theme::format_bytes(value),
+                    stats::Metric::Files => format!("{} files", theme::format_count(value)),
+                };
+                let note = format!("{:02}:00–{:02}:00 · {}", hour, (hour + 1) % 24, amount);
+                bar = bar.cursor_pointer().on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.note = Some(note.clone());
+                        cx.notify();
+                    },
+                ));
+            }
+            bars = bars.child(bar);
         }
 
         let mut axis = div().flex().w_full().pt(px(3.0));
@@ -6147,6 +6259,121 @@ impl DiskApp {
             .child(rows)
     }
 
+    /// What the walks themselves cost: how long they ran and how fast they
+    /// read. A disk tool's next question after "how much" is "how slow".
+    fn stats_performance_card(&self, stats: &stats::Stats) -> Div {
+        let mut rows = div().flex().flex_col();
+        if stats.scans == 0 {
+            rows = rows.child(empty_line("The first finished scan starts the history."));
+        } else {
+            let last = match stats.last_day {
+                Some(day) => format!(
+                    "{} · {}",
+                    stats::format_date(day),
+                    theme::format_bytes(stats.last_bytes)
+                ),
+                None => "—".to_string(),
+            };
+            rows = rows.child(self.stats_fact_row("Last scan", last));
+
+            let duration = match stats.last_timed {
+                Some(scan) => format!(
+                    "{} · {}",
+                    stats::format_duration(scan.elapsed),
+                    stats::format_date(scan.day)
+                ),
+                None => "not recorded".to_string(),
+            };
+            rows = rows.child(self.stats_fact_row("Last duration", duration));
+
+            let average = match (stats.average_elapsed, stats.timed_scans) {
+                (Some(seconds), count) => format!(
+                    "{} · {}",
+                    stats::format_duration(seconds),
+                    count_label(count as usize, "timed scan", "timed scans")
+                ),
+                _ => "—".to_string(),
+            };
+            rows = rows.child(self.stats_fact_row("Average duration", average));
+
+            let walk_rate = stats
+                .last_timed
+                .map(|scan| stats::format_rate(scan.bytes as f64 / scan.elapsed))
+                .unwrap_or_else(|| "—".to_string());
+            rows = rows.child(self.stats_fact_row("Walk rate", walk_rate));
+
+            let file_rate = stats
+                .last_timed
+                .map(|scan| stats::format_file_rate(scan.files as f64 / scan.elapsed))
+                .unwrap_or_else(|| "—".to_string());
+            rows = rows.child(self.stats_fact_row("File rate", file_rate));
+
+            rows = rows.child(self.stats_fact_row(
+                "Total walked",
+                format!(
+                    "{} · {}",
+                    theme::format_bytes(stats.data_walked),
+                    count_label(stats.scans as usize, "scan", "scans")
+                ),
+            ));
+
+            if stats.timed_scans == 0 {
+                rows = rows.child(empty_line(
+                    "Durations are recorded from the next finished scan; older lines carry sizes only.",
+                ));
+            }
+        }
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::hairline())
+            .overflow_hidden()
+            .child(self.insight_header(
+                "Scan performance",
+                "From the saved scan history".to_string(),
+            ))
+            .child(rows)
+    }
+
+    /// A label on the left and its number on the right, for the performance
+    /// card's plain facts.
+    fn stats_fact_row(&self, label: &str, value: String) -> Div {
+        div()
+            .h(px(27.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .w(px(212.0))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_right()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(value),
+            )
+    }
+
     /// One bar row: a label, the proportional fill, its share and the amount.
     fn stats_bar_row(
         &self,
@@ -6237,10 +6464,17 @@ impl DiskApp {
             .overflow_hidden()
             .child(self.insight_header(
                 "Top folders",
-                format!(
-                    "{} folders · biggest first",
-                    theme::format_count(stats.total_dirs)
-                ),
+                match stats.empty_folders {
+                    0 => format!(
+                        "{} folders · biggest first",
+                        theme::format_count(stats.total_dirs)
+                    ),
+                    empty => format!(
+                        "{} folders · {}",
+                        theme::format_count(stats.total_dirs),
+                        count_label(empty as usize, "empty folder", "empty folders")
+                    ),
+                },
             ))
             .child(rows)
     }
@@ -6282,7 +6516,7 @@ impl DiskApp {
     }
 
     /// Every volume's capacity, so the page says where the scanned one sits.
-    fn stats_volumes_card(&self) -> Div {
+    fn stats_volumes_card(&self, scanned: Option<&str>) -> Div {
         let mut rows = div().flex().flex_col();
         if self.drives.is_empty() {
             rows = rows.child(empty_line("No volumes reported."));
@@ -6294,11 +6528,14 @@ impl DiskApp {
             } else {
                 0.0
             };
-            let label = if drive.label.is_empty() {
+            let mut label = if drive.label.is_empty() {
                 drive.root.clone()
             } else {
                 format!("{} {}", drive.root, drive.label)
             };
+            if scanned.is_some_and(|root| root.eq_ignore_ascii_case(&drive.root)) {
+                label = format!("● {label}");
+            }
             let color = if fraction >= 0.9 {
                 theme::danger()
             } else {
@@ -6321,7 +6558,13 @@ impl DiskApp {
             .border_1()
             .border_color(theme::hairline())
             .overflow_hidden()
-            .child(self.insight_header("Volumes", "Capacity right now".to_string()))
+            .child(self.insight_header(
+                "Volumes",
+                match scanned {
+                    Some(_) => "Capacity right now · ● scanned".to_string(),
+                    None => "Capacity right now".to_string(),
+                },
+            ))
             .child(rows)
     }
 
@@ -10164,12 +10407,14 @@ fn signed_bytes(delta: i64) -> String {
     }
 }
 
-/// A signed change for the Stats view: `▲ 32%`, `▼ 12%`.
-fn signed_percent(delta: f64) -> String {
-    if delta >= 0.0 {
-        format!("▲ {}", theme::format_percent(delta))
+/// A signed change in a count: `+2`, `−1`, `0`.
+fn signed_count(delta: i64) -> String {
+    if delta > 0 {
+        format!("+{delta}")
+    } else if delta < 0 {
+        format!("−{}", delta.unsigned_abs())
     } else {
-        format!("▼ {}", theme::format_percent(-delta))
+        "0".to_string()
     }
 }
 
